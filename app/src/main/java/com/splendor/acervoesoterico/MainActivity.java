@@ -29,6 +29,7 @@ import android.widget.GridLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -57,7 +58,8 @@ import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-// Acervo Esotérico v1.5.0 — pacote das 50 funções que cabem no Android.
+// Acervo Esotérico v1.6.0 — leitor Webtoon com rolagem contínua como padrão,
+// página a página como opção e escolha de página tocando no marcador.
 // Sem Google Cloud, sem login, sem cartão: seletor de arquivos do Android
 // (Drive dentro do seletor), capinhas leves, guardar no celular opcional,
 // progresso salvo, marcadores, anotações, favoritos, fila, status, estrelas,
@@ -754,7 +756,7 @@ public class MainActivity extends Activity {
     void showSettings() {
         String[] items = {
             "Tema: ameixa (grimório)", "Tema: sépia", "Tema: preto puro",
-            "Modo de leitura: página a página", "Modo de leitura: rolagem (3 páginas)",
+            "Modo de leitura: Webtoon (rolagem contínua)", "Modo de leitura: página a página",
             prefs.getBoolean("keepScreen", false) ? "Tela acesa ao ler: ligado" : "Tela acesa ao ler: desligado",
             "Exportar backup do catálogo", "Importar backup do catálogo",
             "Compartilhar lista de livros"
@@ -763,8 +765,8 @@ public class MainActivity extends Activity {
             if (w <= 2) {
                 prefs.edit().putInt("theme", w).apply();
                 applyTheme(w); buildUi(); updateCats(); render(); refreshStatus();
-            } else if (w == 3) prefs.edit().putBoolean("scrollMode", false).apply();
-            else if (w == 4) prefs.edit().putBoolean("scrollMode", true).apply();
+            } else if (w == 3) prefs.edit().putBoolean("webtoon", true).apply();
+            else if (w == 4) prefs.edit().putBoolean("webtoon", false).apply();
             else if (w == 5) {
                 prefs.edit().putBoolean("keepScreen", !prefs.getBoolean("keepScreen", false)).apply();
                 Toast.makeText(this, "Tela acesa ao ler: " + (prefs.getBoolean("keepScreen", false) ? "ligado" : "desligado"), Toast.LENGTH_SHORT).show();
@@ -875,46 +877,299 @@ public class MainActivity extends Activity {
                 getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             ParcelFileDescriptor fd = ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_ONLY);
             PdfRenderer r = new PdfRenderer(fd);
-            int[] page = {Math.min(Math.max(0, b.page), Math.max(0, r.getPageCount() - 1))};
-            float[] zoom = {1f};
-            b.pageCount = r.getPageCount();
+            final int total = r.getPageCount();
+            final int[] page = {Math.min(Math.max(0, b.page), Math.max(0, total - 1))};
+            final float[] zoom = {1f};
+            // Webtoon (rolagem contínua) é o padrão; página a página é opção.
+            final boolean[] webtoon = {prefs.getBoolean("webtoon", true)};
+            final boolean[] closed = {false};
+            final boolean[] programmatic = {false};
+            b.pageCount = total;
+            // proporção típica do livro, medida na página de abertura
+            final float[] aspect = {1.414f};
+            try {
+                PdfRenderer.Page p0 = r.openPage(page[0]);
+                if (p0.getWidth() > 0) aspect[0] = (float) p0.getHeight() / p0.getWidth();
+                p0.close();
+            } catch (Exception ignored) {}
+            final int screenW = getResources().getDisplayMetrics().widthPixels;
+            final ExecutorService renderEx = Executors.newSingleThreadExecutor();
+            final List<ImageView> pageViews = new ArrayList<>();
+            final Bitmap[] bitmaps = new Bitmap[total];
+            final boolean[] requested = new boolean[total];
+            final int[] stride = {0}; // altura de uma página + respiro, no modo Webtoon
+
             LinearLayout lay = new LinearLayout(this);
             lay.setOrientation(LinearLayout.VERTICAL);
             lay.setBackgroundColor(BG);
-            lay.addView(tv(b.title, 18, GOLD));
+            LinearLayout titleRow = new LinearLayout(this);
+            TextView title = tv(b.title, 18, GOLD);
+            title.setMaxLines(1);
+            Button modeBtn = ghost(webtoon[0] ? "Modo: Webtoon" : "Modo: página");
+            titleRow.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+            titleRow.addView(modeBtn);
+            lay.addView(titleRow);
             ScrollView pageScroll = new ScrollView(this);
             LinearLayout pageCol = new LinearLayout(this);
             pageCol.setOrientation(LinearLayout.VERTICAL);
+            pageCol.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
             pageScroll.addView(pageCol);
             lay.addView(pageScroll, new LinearLayout.LayoutParams(-1, 0, 1));
-            TextView pg = tv("", 14, TEXT);
-            Runnable show = () -> {
-                pageCol.removeAllViews();
-                int w = (int) (1080 * zoom[0]);
-                int count = prefs.getBoolean("scrollMode", false) ? 3 : 1;
-                for (int i = 0; i < count && page[0] + i < r.getPageCount(); i++) {
-                    ImageView iv = new ImageView(this);
-                    iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                    iv.setImageBitmap(renderPage(r, page[0] + i, w));
-                    pageCol.addView(iv);
-                }
-                pg.setText("Página " + (page[0] + 1) + " de " + r.getPageCount());
-                b.page = page[0]; b.pageCount = r.getPageCount();
-                if (page[0] >= r.getPageCount() - 1) b.status = 2;
+            // marcador tocável: abre a escolha de página
+            TextView pg = tv("", 15, GOLD);
+            pg.setPadding(28, 18, 28, 18);
+            pg.setBackgroundColor(CARD);
+            pg.setGravity(android.view.Gravity.CENTER);
+
+            Runnable updateLabel = () -> pg.setText("🔖 Página " + (page[0] + 1) + " de " + total + "  ▾");
+            Runnable saveProgress = () -> {
+                b.page = page[0]; b.pageCount = total;
+                if (page[0] >= total - 1) b.status = 2;
+                else if (b.status == 0) b.status = 1;
                 saveCatalog();
             };
+
+            // renderiza uma página fora da tela principal, só as perto da vista
+            java.util.function.IntConsumer requestPage = idx -> {
+                if (idx < 0 || idx >= total || bitmaps[idx] != null || requested[idx]) return;
+                requested[idx] = true;
+                renderEx.execute(() -> {
+                    Bitmap bm = null;
+                    try {
+                        synchronized (r) {
+                            if (!closed[0]) {
+                                int w = Math.max(320, Math.min(1440, (int) (screenW * Math.min(1f, zoom[0]))));
+                                bm = renderPage(r, idx, w);
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                    final Bitmap fbm = bm;
+                    ui.post(() -> {
+                        requested[idx] = false;
+                        if (closed[0] || fbm == null) { if (fbm != null) fbm.recycle(); return; }
+                        if (idx < pageViews.size() && webtoon[0]) {
+                            Bitmap old = bitmaps[idx];
+                            bitmaps[idx] = fbm;
+                            pageViews.get(idx).setImageBitmap(fbm);
+                            if (old != null && old != fbm) old.recycle();
+                        } else fbm.recycle();
+                    });
+                });
+            };
+
+            Runnable renderVisible = () -> {
+                if (!webtoon[0] || stride[0] <= 0) return;
+                int y = pageScroll.getScrollY();
+                int vh = pageScroll.getHeight();
+                int first = Math.max(0, y / stride[0] - 1);
+                int last = Math.min(total - 1, (y + Math.max(vh, stride[0])) / stride[0] + 2);
+                for (int i = first; i <= last; i++) requestPage.accept(i);
+                // libera páginas longe da vista para não pesar a memória
+                for (int i = 0; i < total; i++) {
+                    if ((i < first - 3 || i > last + 3) && bitmaps[i] != null) {
+                        if (i < pageViews.size()) pageViews.get(i).setImageBitmap(null);
+                        bitmaps[i].recycle();
+                        bitmaps[i] = null;
+                    }
+                }
+            };
+
+            java.util.function.IntConsumer goToPage = idx -> {
+                page[0] = Math.min(Math.max(0, idx), total - 1);
+                updateLabel.run();
+                saveProgress.run();
+                if (webtoon[0]) {
+                    programmatic[0] = true;
+                    pageScroll.post(() -> {
+                        pageScroll.scrollTo(0, page[0] * stride[0]);
+                        renderVisible.run();
+                        pageScroll.postDelayed(() -> programmatic[0] = false, 350);
+                    });
+                }
+            };
+
+            Runnable buildContent = () -> {
+                for (int i = 0; i < total; i++) {
+                    if (bitmaps[i] != null) { bitmaps[i].recycle(); bitmaps[i] = null; }
+                    requested[i] = false;
+                }
+                pageViews.clear();
+                pageCol.removeAllViews();
+                float effZoom = Math.min(1f, zoom[0]);
+                int colW = (int) (screenW * effZoom);
+                int pageH = Math.max(200, (int) (colW * aspect[0]));
+                if (webtoon[0]) {
+                    stride[0] = pageH + 10;
+                    for (int i = 0; i < total; i++) {
+                        ImageView iv = new ImageView(this);
+                        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                        iv.setBackgroundColor(0xFF1B1226);
+                        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(colW, pageH);
+                        lp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
+                        lp.setMargins(0, 0, 0, 10);
+                        pageCol.addView(iv, lp);
+                        pageViews.add(iv);
+                    }
+                    programmatic[0] = true;
+                    pageScroll.post(() -> {
+                        pageScroll.scrollTo(0, page[0] * stride[0]);
+                        renderVisible.run();
+                        pageScroll.postDelayed(() -> programmatic[0] = false, 350);
+                    });
+                } else {
+                    stride[0] = 0;
+                    ImageView iv = new ImageView(this);
+                    iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    iv.setBackgroundColor(Color.WHITE);
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(colW, pageH);
+                    lp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
+                    pageCol.addView(iv, lp);
+                    pageViews.add(iv);
+                    final int idx = page[0];
+                    renderEx.execute(() -> {
+                        Bitmap bm = null;
+                        try {
+                            synchronized (r) {
+                                if (!closed[0]) bm = renderPage(r, idx, Math.max(320, Math.min(1440, colW)));
+                            }
+                        } catch (Exception ignored) {}
+                        final Bitmap fbm = bm;
+                        ui.post(() -> {
+                            if (closed[0] || fbm == null) { if (fbm != null) fbm.recycle(); return; }
+                            if (!webtoon[0] && page[0] == idx && !pageViews.isEmpty()) {
+                                Bitmap old = bitmaps[idx];
+                                bitmaps[idx] = fbm;
+                                pageViews.get(0).setImageBitmap(fbm);
+                                if (old != null && old != fbm) old.recycle();
+                            } else fbm.recycle();
+                        });
+                    });
+                    pageScroll.post(() -> pageScroll.scrollTo(0, 0));
+                }
+                updateLabel.run();
+                saveProgress.run();
+            };
+
+            // rolando no Webtoon, a página atual acompanha e o progresso salva
+            pageScroll.setOnScrollChangeListener((v, x, y, ox, oy) -> {
+                if (!webtoon[0] || stride[0] <= 0) return;
+                renderVisible.run();
+                if (programmatic[0]) return;
+                int vh = pageScroll.getHeight();
+                int contentH = pageCol.getHeight();
+                int cur;
+                if (y + vh >= contentH - 4) cur = total - 1;
+                else cur = Math.min(total - 1, Math.max(0, (y + vh / 3) / stride[0]));
+                if (cur != page[0]) {
+                    page[0] = cur;
+                    updateLabel.run();
+                    saveProgress.run();
+                }
+            });
+
+            modeBtn.setOnClickListener(v -> {
+                webtoon[0] = !webtoon[0];
+                prefs.edit().putBoolean("webtoon", webtoon[0]).apply();
+                modeBtn.setText(webtoon[0] ? "Modo: Webtoon" : "Modo: página");
+                buildContent.run();
+            });
+
+            // tocar no marcador: escolher a página por número ou deslizante
+            pg.setOnClickListener(v -> {
+                LinearLayout box = new LinearLayout(this);
+                box.setOrientation(LinearLayout.VERTICAL);
+                box.setPadding(40, 24, 40, 8);
+                TextView label = tv("Página " + (page[0] + 1) + " de " + total, 16, TEXT);
+                box.addView(label);
+                SeekBar seek = new SeekBar(this);
+                seek.setMax(Math.max(0, total - 1));
+                seek.setProgress(page[0]);
+                box.addView(seek);
+                EditText num = new EditText(this);
+                num.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+                num.setText(String.valueOf(page[0] + 1));
+                num.setSelectAllOnFocus(true);
+                num.setHint("Número da página (1 a " + total + ")");
+                box.addView(num);
+                final boolean[] syncing = {false};
+                seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                    public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                        label.setText("Página " + (p + 1) + " de " + total);
+                        if (fromUser && !syncing[0]) {
+                            syncing[0] = true;
+                            num.setText(String.valueOf(p + 1));
+                            syncing[0] = false;
+                        }
+                    }
+                    public void onStartTrackingTouch(SeekBar s) {}
+                    public void onStopTrackingTouch(SeekBar s) {}
+                });
+                num.addTextChangedListener(new TextWatcher() {
+                    public void afterTextChanged(Editable e) {
+                        if (syncing[0]) return;
+                        try {
+                            int p = Integer.parseInt(e.toString().trim());
+                            if (p >= 1 && p <= total) {
+                                syncing[0] = true;
+                                seek.setProgress(p - 1);
+                                label.setText("Página " + p + " de " + total);
+                                syncing[0] = false;
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    public void beforeTextChanged(CharSequence s, int a, int c, int d) {}
+                    public void onTextChanged(CharSequence s, int a, int c, int d) {}
+                });
+                AlertDialog[] holder = new AlertDialog[1];
+                if (b.bookmarks.length() > 0) {
+                    box.addView(tv("Marcadores", 15, GOLD));
+                    for (int i = 0; i < b.bookmarks.length(); i++) {
+                        JSONObject m = b.bookmarks.optJSONObject(i);
+                        if (m == null) continue;
+                        final int mp = m.optInt("page", 0);
+                        Button mb = ghost("🔖 pág. " + (mp + 1)
+                                + (m.optString("name", "").isEmpty() ? "" : " — " + m.optString("name", "")));
+                        mb.setOnClickListener(x -> {
+                            if (holder[0] != null) holder[0].dismiss();
+                            goToPage.accept(mp);
+                            if (!webtoon[0]) buildContent.run();
+                        });
+                        box.addView(mb);
+                    }
+                }
+                holder[0] = new AlertDialog.Builder(this)
+                        .setTitle("Ir para a página")
+                        .setView(box)
+                        .setPositiveButton("Ir", (x, y) -> {
+                            int target = seek.getProgress();
+                            try {
+                                int p = Integer.parseInt(num.getText().toString().trim());
+                                if (p >= 1 && p <= total) target = p - 1;
+                            } catch (Exception ignored) {}
+                            goToPage.accept(target);
+                            if (!webtoon[0]) buildContent.run();
+                        })
+                        .setNegativeButton("Cancelar", null)
+                        .create();
+                holder[0].show();
+            });
+
             LinearLayout row = new LinearLayout(this);
             Button prev = btn("◀"), next = btn("▶");
-            prev.setOnClickListener(v -> { if (page[0] > 0) { page[0]--; show.run(); } });
-            next.setOnClickListener(v -> { if (page[0] < r.getPageCount() - 1) { page[0]++; show.run(); } });
+            prev.setOnClickListener(v -> {
+                if (page[0] > 0) { goToPage.accept(page[0] - 1); if (!webtoon[0]) buildContent.run(); }
+            });
+            next.setOnClickListener(v -> {
+                if (page[0] < total - 1) { goToPage.accept(page[0] + 1); if (!webtoon[0]) buildContent.run(); }
+            });
             row.addView(prev, new LinearLayout.LayoutParams(0, -2, 1));
-            row.addView(pg);
+            row.addView(pg, new LinearLayout.LayoutParams(0, -2, 2));
             row.addView(next, new LinearLayout.LayoutParams(0, -2, 1));
             lay.addView(row);
             LinearLayout row2 = new LinearLayout(this);
             Button zoomOut = ghost("Zoom −"), zoomIn = ghost("Zoom +");
-            zoomOut.setOnClickListener(v -> { zoom[0] = Math.max(0.5f, zoom[0] - 0.25f); show.run(); });
-            zoomIn.setOnClickListener(v -> { zoom[0] = Math.min(3f, zoom[0] + 0.25f); show.run(); });
+            zoomOut.setOnClickListener(v -> { zoom[0] = Math.max(0.6f, zoom[0] - 0.2f); buildContent.run(); });
+            zoomIn.setOnClickListener(v -> { zoom[0] = Math.min(1f, zoom[0] + 0.2f); buildContent.run(); });
             Button mark = ghost("🔖 Marcar");
             mark.setOnClickListener(v -> {
                 EditText in = new EditText(this);
@@ -949,7 +1204,7 @@ public class MainActivity extends Activity {
             speak.setOnClickListener(v -> {
                 if (!ttsReady) { Toast.makeText(this, "Voz em português não disponível neste aparelho.", Toast.LENGTH_LONG).show(); return; }
                 String noteTxt = b.notes.optString(String.valueOf(page[0]), "");
-                String txt = b.title + ". Página " + (page[0] + 1) + " de " + r.getPageCount() + "."
+                String txt = b.title + ". Página " + (page[0] + 1) + " de " + total + "."
                         + (noteTxt.isEmpty() ? "" : " Sua anotação: " + noteTxt);
                 tts.speak(txt, TextToSpeech.QUEUE_FLUSH, null, "acervo");
             });
@@ -962,14 +1217,24 @@ public class MainActivity extends Activity {
             AlertDialog d = new AlertDialog.Builder(this).setView(lay)
                     .setNegativeButton("Fechar", null).create();
             d.setOnDismissListener(x -> {
-                b.page = page[0]; saveCatalog(); render();
+                closed[0] = true;
+                saveProgress.run();
+                logHistory(b);
+                render();
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 if (tts != null) tts.stop();
-                try { r.close(); fd.close(); } catch (Exception ignored) {}
-                if (deleteOnClose) temp.delete();
+                renderEx.shutdownNow();
+                // fecha o renderizador depois que a fila de renderização parar
+                new Thread(() -> {
+                    try { Thread.sleep(300); } catch (Exception ignored) {}
+                    synchronized (r) {
+                        try { r.close(); fd.close(); } catch (Exception ignored) {}
+                    }
+                    if (deleteOnClose) temp.delete();
+                }).start();
             });
             d.show();
-            show.run();
+            buildContent.run();
         } catch (Exception e) {
             if (deleteOnClose) temp.delete();
             status.setText("Não consegui abrir o livro: " + e.getMessage());
