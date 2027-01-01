@@ -2,8 +2,17 @@ package com.splendor.acervoesoterico;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.KeyguardManager;
 import android.app.ProgressDialog;
+import android.content.Context;
 import android.content.Intent;
+import android.hardware.biometrics.BiometricPrompt;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioTrack;
+import android.media.ToneGenerator;
+import android.os.CancellationSignal;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Bitmap;
@@ -19,6 +28,7 @@ import android.provider.OpenableColumns;
 import android.speech.tts.TextToSpeech;
 import android.text.Editable;
 import android.text.TextWatcher;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.AdapterView;
@@ -58,7 +68,11 @@ import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-// Acervo Esotérico v1.6.0 — leitor Webtoon com rolagem contínua como padrão,
+// Acervo Esotérico v1.7.0 — segunda lista: posição exata da rolagem, foco,
+// bordas, rolagem automática, timer, som ambiente gerado, diário/sonhos/
+// rituais, lua, correspondências, trilha, quiz, cartões, desejos, mais
+// relidos, tema por tradição, apresentação, trava do aparelho, privados,
+// visitante e relatório mensal. Base v1.6.0: leitor Webtoon como padrão,
 // página a página como opção e escolha de página tocando no marcador.
 // Sem Google Cloud, sem login, sem cartão: seletor de arquivos do Android
 // (Drive dentro do seletor), capinhas leves, guardar no celular opcional,
@@ -82,12 +96,16 @@ public class MainActivity extends Activity {
     SharedPreferences prefs;
     TextToSpeech tts;
     boolean ttsReady = false;
+    boolean sessionUnlocked = false; // trava/private liberados nesta sessão
+    AudioTrack ambientTrack;
+    volatile boolean ambientOn = false;
+    static final int REQ_CREDENTIAL = 21, REQ_CREDENTIAL_PRIVATE = 22;
 
     static class Book {
         String uri, name, title, cat, tags = "", shelf = "";
         long size, lastRead = 0, added = System.currentTimeMillis();
-        int page, pageCount, status = 0, stars = 0;
-        boolean fav = false, queue = false;
+        int page, pageCount, status = 0, stars = 0, opens = 0;
+        boolean fav = false, queue = false, priv = false;
         JSONArray bookmarks = new JSONArray(); // {page, name}
         JSONObject notes = new JSONObject();   // "page" -> texto
         Book(String uri, String name, long size) {
@@ -132,6 +150,8 @@ public class MainActivity extends Activity {
         if (books.isEmpty())
             status.setText("Toque em Adicionar livros, abra o Drive no seletor, entre na pasta Livros e marque os PDFs. Sem login e sem cartão.");
         else refreshStatus();
+        if (prefs.getBoolean("lock", false) && !prefs.getBoolean("visitor", false)) askCredential(false);
+        else remindStoppedBook();
     }
 
     void applyTheme(int t) {
@@ -182,12 +202,22 @@ public class MainActivity extends Activity {
 
     void buildUi() {
         ScrollView sv = new ScrollView(this);
-        sv.setBackgroundColor(BG);
+        int bg = BG;
+        if (prefs != null && prefs.getBoolean("moonBg", true)) {
+            double age = moonAgeDays(System.currentTimeMillis());
+            double illum = 0.5 * (1 - Math.cos(2 * Math.PI * age / 29.53058867));
+            int lift = (int) (illum * 22); // lua cheia clareia o grimório um pouco
+            bg = Color.rgb(Math.min(255, Color.red(BG) + lift),
+                    Math.min(255, Color.green(BG) + lift / 2),
+                    Math.min(255, Color.blue(BG) + lift));
+        }
+        sv.setBackgroundColor(bg);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(36, 48, 36, 36);
         sv.addView(root);
         root.addView(tv("☾  ACERVO ESOTÉRICO", 26, GOLD));
+        root.addView(tv(moonLabel() + (prefs.getBoolean("visitor", false) ? "  ·  Modo visitante (sem anotações nem privados)" : ""), 14, MUTED));
         root.addView(tv("Seus livros ficam no Drive. Guarde no celular só os que você quiser ler sem baixar.", 15, MUTED));
         status = tv("", 14, TEXT);
         status.setPadding(0, 24, 0, 12);
@@ -214,6 +244,20 @@ public class MainActivity extends Activity {
         row2.addView(view, new LinearLayout.LayoutParams(0, -2, 1));
         row2.addView(settings, new LinearLayout.LayoutParams(0, -2, 1));
         root.addView(row2);
+        LinearLayout rowStudy = new LinearLayout(this);
+        Button study = ghost("Estudo");
+        study.setOnClickListener(v -> showStudyMenu());
+        Button moon = ghost("☾ Lua");
+        moon.setOnClickListener(v -> showMoonCalendar());
+        Button wish = ghost("Desejos");
+        wish.setOnClickListener(v -> showWishlist());
+        Button present = ghost("Apresentar");
+        present.setOnClickListener(v -> presentationMode(0));
+        rowStudy.addView(study, new LinearLayout.LayoutParams(0, -2, 1));
+        rowStudy.addView(moon, new LinearLayout.LayoutParams(0, -2, 1));
+        rowStudy.addView(wish, new LinearLayout.LayoutParams(0, -2, 1));
+        rowStudy.addView(present, new LinearLayout.LayoutParams(0, -2, 1));
+        root.addView(rowStudy);
         search = new EditText(this);
         search.setHint("Buscar título, autor, etiqueta ou estante");
         search.setTextColor(TEXT); search.setHintTextColor(MUTED);
@@ -233,7 +277,7 @@ public class MainActivity extends Activity {
         statusFilter = spinner(new String[]{"Todos os status", "Quero ler", "Lendo", "Lido", "Abandonado",
                 "★ Favoritos", "Fila de leitura", "Guardados no celular"});
         sortSpinner = spinner(new String[]{"Ordenar: título", "Ordenar: última leitura", "Ordenar: páginas",
-                "Ordenar: estrelas", "Ordenar: adicionados"});
+                "Ordenar: estrelas", "Ordenar: adicionados", "Ordenar: mais relidos"});
         row3.addView(statusFilter, new LinearLayout.LayoutParams(0, -2, 1));
         row3.addView(sortSpinner, new LinearLayout.LayoutParams(0, -2, 1));
         root.addView(row3);
@@ -255,6 +299,17 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        if (req == REQ_CREDENTIAL || req == REQ_CREDENTIAL_PRIVATE) {
+            if (res == RESULT_OK) {
+                sessionUnlocked = true;
+                render(); refreshStatus(); remindStoppedBook();
+                Toast.makeText(this, "Acervo liberado.", Toast.LENGTH_SHORT).show();
+            } else if (req == REQ_CREDENTIAL) {
+                Toast.makeText(this, "Trava não liberada. O acervo continua fechado.", Toast.LENGTH_LONG).show();
+                finish();
+            }
+            return;
+        }
         if (res != RESULT_OK || data == null) return;
         if (req == REQ_EXPORT && data.getData() != null) { writeBackup(data.getData()); return; }
         if (req == REQ_IMPORT && data.getData() != null) { readBackup(data.getData()); return; }
@@ -336,6 +391,7 @@ public class MainActivity extends Activity {
         o.put("page", b.page); o.put("pageCount", b.pageCount);
         o.put("status", b.status); o.put("stars", b.stars);
         o.put("fav", b.fav); o.put("queue", b.queue);
+        o.put("priv", b.priv); o.put("opens", b.opens);
         o.put("tags", b.tags); o.put("shelf", b.shelf);
         o.put("lastRead", b.lastRead); o.put("added", b.added);
         o.put("bookmarks", b.bookmarks); o.put("notes", b.notes);
@@ -346,6 +402,7 @@ public class MainActivity extends Activity {
         b.page = o.optInt("page", 0); b.pageCount = o.optInt("pageCount", 0);
         b.status = o.optInt("status", 0); b.stars = o.optInt("stars", 0);
         b.fav = o.optBoolean("fav", false); b.queue = o.optBoolean("queue", false);
+        b.priv = o.optBoolean("priv", false); b.opens = o.optInt("opens", 0);
         b.tags = o.optString("tags", ""); b.shelf = o.optString("shelf", "");
         b.lastRead = o.optLong("lastRead", 0); b.added = o.optLong("added", System.currentTimeMillis());
         b.bookmarks = o.optJSONArray("bookmarks"); if (b.bookmarks == null) b.bookmarks = new JSONArray();
@@ -398,6 +455,7 @@ public class MainActivity extends Activity {
         int sf = statusFilter == null ? 0 : statusFilter.getSelectedItemPosition();
         List<Book> out = new ArrayList<>();
         for (Book b : books) {
+            if (b.priv && (!sessionUnlocked || prefs.getBoolean("visitor", false))) continue;
             if (!q.isEmpty() && !(b.title.toLowerCase().contains(q) || b.tags.toLowerCase().contains(q)
                     || b.shelf.toLowerCase().contains(q) || b.cat.toLowerCase().contains(q))) continue;
             if (c.startsWith("Estante: ")) { if (!b.shelf.equals(c.substring(9))) continue; }
@@ -415,6 +473,7 @@ public class MainActivity extends Activity {
                 case 2: return Integer.compare(b.pageCount, a.pageCount);
                 case 3: return Integer.compare(b.stars, a.stars);
                 case 4: return Long.compare(b.added, a.added);
+                case 5: return Integer.compare(b.opens, a.opens);
                 default: return a.title.compareToIgnoreCase(b.title);
             }
         });
@@ -480,7 +539,8 @@ public class MainActivity extends Activity {
         if (b.stars > 0) meta += " · " + b.starsLabel();
         if (!b.shelf.isEmpty()) meta += " · Estante: " + b.shelf;
         if (b.queue) meta += " · na fila";
-        col.addView(tv(meta, 14, GOLD));
+        col.addView(tv(meta, 14, accentFor(b.cat)));
+        if (b.opens > 1) col.addView(tv("Aberto " + b.opens + " vezes" + (b.priv ? " · privado" : ""), 13, MUTED));
         if (!b.tags.isEmpty()) col.addView(tv("Etiquetas: " + b.tags, 13, MUTED));
         if (isSaved(b)) col.addView(tv("✓ Guardado no celular · " + sizeLabel(savedFile(b).length()), 14, GOLD));
         if (b.pageCount > 0 && b.page > 0) {
@@ -495,13 +555,17 @@ public class MainActivity extends Activity {
         Button det = ghost("Detalhes");
         det.setOnClickListener(v -> showDetails(b));
         row.addView(read, new LinearLayout.LayoutParams(0, -2, 2));
-        row.addView(fav, new LinearLayout.LayoutParams(0, -2, 1));
-        row.addView(det, new LinearLayout.LayoutParams(0, -2, 1));
+        if (!prefs.getBoolean("visitor", false)) {
+            row.addView(fav, new LinearLayout.LayoutParams(0, -2, 1));
+            row.addView(det, new LinearLayout.LayoutParams(0, -2, 1));
+        }
         col.addView(row);
-        Button keep = btn(isSaved(b) ? "✓ Guardado no celular — tocar para tirar" : "Guardar no celular");
-        if (isSaved(b)) { keep.setBackgroundColor(CARD); keep.setTextColor(GOLD); }
-        keep.setOnClickListener(v -> toggleSaved(b));
-        col.addView(keep);
+        if (!prefs.getBoolean("visitor", false)) {
+            Button keep = btn(isSaved(b) ? "✓ Guardado no celular — tocar para tirar" : "Guardar no celular");
+            if (isSaved(b)) { keep.setBackgroundColor(CARD); keep.setTextColor(GOLD); }
+            keep.setOnClickListener(v -> toggleSaved(b));
+            col.addView(keep);
+        }
         card.addView(col, new LinearLayout.LayoutParams(0, -2, 1));
         card.setOnLongClickListener(v -> { showDetails(b); return true; });
         return card;
@@ -545,13 +609,16 @@ public class MainActivity extends Activity {
         EditText shelf = new EditText(this); shelf.setText(b.shelf); shelf.setTextColor(TEXT);
         shelf.setHint("Ex.: Goétia, Tarô, Wicca");
         lay.addView(shelf);
-        final boolean[] fav = {b.fav}, queue = {b.queue};
+        final boolean[] fav = {b.fav}, queue = {b.queue}, priv = {b.priv};
         Button favB = ghost(b.fav ? "★ Favorito — tocar para tirar" : "☆ Marcar favorito");
         favB.setOnClickListener(v -> { fav[0] = !fav[0]; favB.setText(fav[0] ? "★ Favorito — tocar para tirar" : "☆ Marcar favorito"); });
         lay.addView(favB);
         Button qB = ghost(b.queue ? "Na fila de leitura — tocar para tirar" : "Adicionar à fila de leitura");
         qB.setOnClickListener(v -> { queue[0] = !queue[0]; qB.setText(queue[0] ? "Na fila de leitura — tocar para tirar" : "Adicionar à fila de leitura"); });
         lay.addView(qB);
+        Button privB = ghost(b.priv ? "🔒 Livro privado — tocar para mostrar" : "🔓 Tornar livro privado");
+        privB.setOnClickListener(v -> { priv[0] = !priv[0]; privB.setText(priv[0] ? "🔒 Livro privado — tocar para mostrar" : "🔓 Tornar livro privado"); });
+        lay.addView(privB);
         // marcadores e anotações
         if (b.bookmarks.length() > 0) {
             lay.addView(tv("Marcadores", 15, TEXT));
@@ -577,7 +644,7 @@ public class MainActivity extends Activity {
         AlertDialog d = new AlertDialog.Builder(this).setView(sv)
                 .setPositiveButton("Salvar", (x, y) -> {
                     b.status = st.getSelectedItemPosition();
-                    b.stars = stars[0]; b.fav = fav[0]; b.queue = queue[0];
+                    b.stars = stars[0]; b.fav = fav[0]; b.queue = queue[0]; b.priv = priv[0];
                     b.tags = tags.getText().toString().trim();
                     b.shelf = shelf.getText().toString().trim();
                     saveCatalog(); updateCats(); render();
@@ -719,6 +786,15 @@ public class MainActivity extends Activity {
         s.append("Meta do ano: ").append(read).append(" de ").append(goal).append(" livros");
         if (goal > 0) s.append(" (").append(Math.min(100, read * 100 / goal)).append("%)");
         s.append("\n").append(savedSummary());
+        s.append("\nTempo de leitura no mês: ").append(monthMinutes()).append(" min");
+        List<Book> top = new ArrayList<>(books);
+        Collections.sort(top, (a, b) -> Integer.compare(b.opens, a.opens));
+        if (!top.isEmpty() && top.get(0).opens > 0) {
+            s.append("\n\nMais relidos:");
+            for (int i = 0; i < Math.min(5, top.size()) && top.get(i).opens > 0; i++)
+                s.append("\n").append(i + 1).append(". ").append(top.get(i).title)
+                 .append(" (").append(top.get(i).opens).append(" aberturas)");
+        }
         String hist = prefs.getString("history", "");
         if (!hist.isEmpty()) s.append("\n\nHistórico recente:\n").append(hist);
         EditText goalIn = new EditText(this);
@@ -758,6 +834,11 @@ public class MainActivity extends Activity {
             "Tema: ameixa (grimório)", "Tema: sépia", "Tema: preto puro",
             "Modo de leitura: Webtoon (rolagem contínua)", "Modo de leitura: página a página",
             prefs.getBoolean("keepScreen", false) ? "Tela acesa ao ler: ligado" : "Tela acesa ao ler: desligado",
+            prefs.getBoolean("lock", false) ? "🔒 Trava ao abrir: ligada" : "🔓 Trava ao abrir (digital/senha do aparelho): desligada",
+            sessionUnlocked ? "Livros privados: visíveis nesta sessão" : "Mostrar livros privados (pede digital/senha)",
+            prefs.getBoolean("visitor", false) ? "Modo visitante: ligado — tocar para sair" : "Modo visitante: desligado",
+            prefs.getBoolean("moonBg", true) ? "Fundo muda com a lua: ligado" : "Fundo muda com a lua: desligado",
+            "Relatório mensal de leitura (compartilhar)",
             "Exportar backup do catálogo", "Importar backup do catálogo",
             "Compartilhar lista de livros"
         };
@@ -771,19 +852,41 @@ public class MainActivity extends Activity {
                 prefs.edit().putBoolean("keepScreen", !prefs.getBoolean("keepScreen", false)).apply();
                 Toast.makeText(this, "Tela acesa ao ler: " + (prefs.getBoolean("keepScreen", false) ? "ligado" : "desligado"), Toast.LENGTH_SHORT).show();
             } else if (w == 6) {
+                boolean on = !prefs.getBoolean("lock", false);
+                prefs.edit().putBoolean("lock", on).apply();
+                Toast.makeText(this, on
+                    ? "Trava ligada: ao abrir, pede a digital ou a senha do aparelho."
+                    : "Trava desligada.", Toast.LENGTH_LONG).show();
+            } else if (w == 7) {
+                if (sessionUnlocked) { sessionUnlocked = false; render(); }
+                else askCredential(true);
+            } else if (w == 8) {
+                boolean on = !prefs.getBoolean("visitor", false);
+                prefs.edit().putBoolean("visitor", on).apply();
+                if (on) sessionUnlocked = false;
+                buildUi(); updateCats(); render(); refreshStatus();
+                Toast.makeText(this, on
+                    ? "Modo visitante: sem anotações, sem privados, sem editar."
+                    : "Modo visitante desligado.", Toast.LENGTH_LONG).show();
+            } else if (w == 9) {
+                prefs.edit().putBoolean("moonBg", !prefs.getBoolean("moonBg", true)).apply();
+                buildUi(); updateCats(); render(); refreshStatus();
+            } else if (w == 10) shareMonthlyReport();
+            else if (w == 11) {
                 Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
                 i.addCategory(Intent.CATEGORY_OPENABLE);
                 i.setType("application/json");
                 i.putExtra(Intent.EXTRA_TITLE, "acervo-esoterico-backup.json");
                 startActivityForResult(i, REQ_EXPORT);
-            } else if (w == 7) {
+            } else if (w == 12) {
                 Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                 i.addCategory(Intent.CATEGORY_OPENABLE);
                 i.setType("*/*");
                 startActivityForResult(i, REQ_IMPORT);
-            } else if (w == 8) {
+            } else if (w == 13) {
                 StringBuilder s = new StringBuilder("Acervo Esotérico — meus livros\n\n");
-                for (Book b : books) s.append("• ").append(b.title).append(" (").append(b.cat).append(")\n");
+                for (Book b : books) if (!b.priv || sessionUnlocked)
+                    s.append("• ").append(b.title).append(" (").append(b.cat).append(")\n");
                 Intent i = new Intent(Intent.ACTION_SEND);
                 i.setType("text/plain");
                 i.putExtra(Intent.EXTRA_TEXT, s.toString());
@@ -842,6 +945,7 @@ public class MainActivity extends Activity {
 
     // ---------- leitura ----------
     void openBook(Book b) {
+        b.opens++;
         b.lastRead = System.currentTimeMillis();
         if (b.status == 0) b.status = 1;
         logHistory(b);
@@ -903,12 +1007,21 @@ public class MainActivity extends Activity {
             lay.setOrientation(LinearLayout.VERTICAL);
             lay.setBackgroundColor(BG);
             LinearLayout titleRow = new LinearLayout(this);
-            TextView title = tv(b.title, 18, GOLD);
+            TextView title = tv(b.title, 18, accentFor(b.cat));
             title.setMaxLines(1);
             Button modeBtn = ghost(webtoon[0] ? "Modo: Webtoon" : "Modo: página");
             titleRow.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
             titleRow.addView(modeBtn);
             lay.addView(titleRow);
+            // modo foco: some tudo, fica só a página e esta barrinha para voltar
+            TextView focusBar = tv("☾ Foco — tocar para mostrar os controles", 13, MUTED);
+            focusBar.setGravity(android.view.Gravity.CENTER);
+            focusBar.setPadding(0, 10, 0, 10);
+            focusBar.setVisibility(View.GONE);
+            lay.addView(focusBar);
+            final long readerStart = System.currentTimeMillis();
+            final boolean[] autoScroll = {false};
+            final Runnable[] autoTask = new Runnable[1];
             ScrollView pageScroll = new ScrollView(this);
             LinearLayout pageCol = new LinearLayout(this);
             pageCol.setOrientation(LinearLayout.VERTICAL);
@@ -976,6 +1089,7 @@ public class MainActivity extends Activity {
 
             java.util.function.IntConsumer goToPage = idx -> {
                 page[0] = Math.min(Math.max(0, idx), total - 1);
+                prefs.edit().putFloat("pos_" + b.id(), 0f).apply();
                 updateLabel.run();
                 saveProgress.run();
                 if (webtoon[0]) {
@@ -1011,8 +1125,9 @@ public class MainActivity extends Activity {
                         pageViews.add(iv);
                     }
                     programmatic[0] = true;
+                    final float frac = prefs.getFloat("pos_" + b.id(), 0f);
                     pageScroll.post(() -> {
-                        pageScroll.scrollTo(0, page[0] * stride[0]);
+                        pageScroll.scrollTo(0, page[0] * stride[0] + (int) (frac * stride[0]));
                         renderVisible.run();
                         pageScroll.postDelayed(() -> programmatic[0] = false, 350);
                     });
@@ -1060,6 +1175,9 @@ public class MainActivity extends Activity {
                 int cur;
                 if (y + vh >= contentH - 4) cur = total - 1;
                 else cur = Math.min(total - 1, Math.max(0, (y + vh / 3) / stride[0]));
+                // posição exata: fração dentro da página atual, para retomar na linha
+                float frac = (y - cur * stride[0]) / (float) stride[0];
+                prefs.edit().putFloat("pos_" + b.id(), Math.max(0f, Math.min(0.99f, frac))).apply();
                 if (cur != page[0]) {
                     page[0] = cur;
                     updateLabel.run();
@@ -1210,14 +1328,98 @@ public class MainActivity extends Activity {
             });
             row2.addView(zoomOut, new LinearLayout.LayoutParams(0, -2, 1));
             row2.addView(zoomIn, new LinearLayout.LayoutParams(0, -2, 1));
-            row2.addView(mark, new LinearLayout.LayoutParams(0, -2, 1));
-            row2.addView(note, new LinearLayout.LayoutParams(0, -2, 1));
+            if (!prefs.getBoolean("visitor", false)) {
+                row2.addView(mark, new LinearLayout.LayoutParams(0, -2, 1));
+                row2.addView(note, new LinearLayout.LayoutParams(0, -2, 1));
+            }
             row2.addView(speak, new LinearLayout.LayoutParams(0, -2, 1));
             lay.addView(row2);
+            // linha nova: foco, rolagem automática, timer e som ambiente
+            LinearLayout row3 = new LinearLayout(this);
+            Button focusBtn = ghost("☾ Foco");
+            Runnable setFocus = () -> {
+                boolean on = focusBar.getVisibility() == View.GONE;
+                titleRow.setVisibility(on ? View.GONE : View.VISIBLE);
+                row.setVisibility(on ? View.GONE : View.VISIBLE);
+                row2.setVisibility(on ? View.GONE : View.VISIBLE);
+                row3.setVisibility(on ? View.GONE : View.VISIBLE);
+                focusBar.setVisibility(on ? View.VISIBLE : View.GONE);
+            };
+            focusBtn.setOnClickListener(v -> setFocus.run());
+            focusBar.setOnClickListener(v -> setFocus.run());
+            Button autoBtn = ghost("▶ Rolar");
+            autoTask[0] = () -> {
+                if (!autoScroll[0] || closed[0]) return;
+                int speed = prefs.getInt("autoSpeed", 4);
+                pageScroll.smoothScrollBy(0, speed * 6);
+                ui.postDelayed(autoTask[0], 60);
+            };
+            autoBtn.setOnClickListener(v -> {
+                autoScroll[0] = !autoScroll[0];
+                autoBtn.setText(autoScroll[0] ? "⏸ Rolar" : "▶ Rolar");
+                if (autoScroll[0]) ui.post(autoTask[0]);
+            });
+            autoBtn.setOnLongClickListener(v -> {
+                SeekBar seek = new SeekBar(this);
+                seek.setMax(9); seek.setProgress(prefs.getInt("autoSpeed", 4) - 1);
+                new AlertDialog.Builder(this).setTitle("Velocidade da rolagem automática").setView(seek)
+                        .setPositiveButton("Salvar", (x, y) -> prefs.edit().putInt("autoSpeed", seek.getProgress() + 1).apply())
+                        .setNegativeButton("Cancelar", null).show();
+                return true;
+            });
+            Button timerBtn = ghost("⏱ Timer");
+            timerBtn.setOnClickListener(v -> {
+                String[] opts = {"5 minutos", "10 minutos", "15 minutos", "25 minutos (pomodoro)", "45 minutos"};
+                int[] mins = {5, 10, 15, 25, 45};
+                new AlertDialog.Builder(this).setTitle("Timer de leitura — aviso de pausa")
+                        .setItems(opts, (dd, w) -> {
+                            Toast.makeText(this, "Timer de " + mins[w] + " minutos ligado. Boa leitura.", Toast.LENGTH_SHORT).show();
+                            ui.postDelayed(() -> {
+                                if (closed[0]) return;
+                                try { new ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80)
+                                        .startTone(ToneGenerator.TONE_PROP_BEEP, 600); } catch (Exception ignored) {}
+                                new AlertDialog.Builder(this).setTitle("⏱ Pausa")
+                                        .setMessage("Você leu " + mins[w] + " minutos de \"" + b.title
+                                                + "\". Descanse os olhos um pouco — o progresso já está salvo.")
+                                        .setPositiveButton("Continuar lendo", null).show();
+                            }, mins[w] * 60000L);
+                        }).show();
+            });
+            Button ambientBtn = ghost(ambientOn ? "♪ Som: ligado" : "♪ Som");
+            ambientBtn.setOnClickListener(v -> {
+                toggleAmbient();
+                ambientBtn.setText(ambientOn ? "♪ Som: ligado" : "♪ Som");
+            });
+            row3.addView(focusBtn, new LinearLayout.LayoutParams(0, -2, 1));
+            row3.addView(autoBtn, new LinearLayout.LayoutParams(0, -2, 1));
+            row3.addView(timerBtn, new LinearLayout.LayoutParams(0, -2, 1));
+            row3.addView(ambientBtn, new LinearLayout.LayoutParams(0, -2, 1));
+            lay.addView(row3);
+            // toque nas bordas: direita avança uma tela, esquerda volta
+            final float[] downAt = new float[2];
+            final long[] downTime = {0};
+            pageScroll.setOnTouchListener((v, e) -> {
+                if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                    downAt[0] = e.getX(); downAt[1] = e.getY();
+                    downTime[0] = System.currentTimeMillis();
+                } else if (e.getAction() == MotionEvent.ACTION_UP
+                        && System.currentTimeMillis() - downTime[0] < 300
+                        && Math.abs(e.getX() - downAt[0]) < 40
+                        && Math.abs(e.getY() - downAt[1]) < 40) {
+                    int w = pageScroll.getWidth();
+                    int step = Math.max(300, pageScroll.getHeight() - 120);
+                    if (e.getX() > w * 0.85f) pageScroll.smoothScrollBy(0, step);
+                    else if (e.getX() < w * 0.15f) pageScroll.smoothScrollBy(0, -step);
+                }
+                return false;
+            });
             AlertDialog d = new AlertDialog.Builder(this).setView(lay)
                     .setNegativeButton("Fechar", null).create();
             d.setOnDismissListener(x -> {
                 closed[0] = true;
+                autoScroll[0] = false;
+                stopAmbient();
+                addReadingMinutes((System.currentTimeMillis() - readerStart) / 60000);
                 saveProgress.run();
                 logHistory(b);
                 render();
@@ -1241,7 +1443,495 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ---------- v1.7.0: lua, tradição, trava, estudo e mais ----------
+    int accentFor(String cat) {
+        if (cat == null) return GOLD;
+        if (cat.contains("Goétia")) return 0xFFE05252;
+        if (cat.contains("Wicca") || cat.contains("Bruxaria")) return 0xFF7BC47F;
+        if (cat.contains("Tarot")) return 0xFFB388FF;
+        if (cat.contains("Xamanismo")) return 0xFF4DB6AC;
+        if (cat.contains("Cipriano")) return 0xFFFFB74D;
+        if (cat.contains("Sombras")) return 0xFF90A4AE;
+        return GOLD;
+    }
+
+    // fase da lua por cálculo astronômico simples (lua nova conhecida: 2000-01-06 18:14 UTC)
+    double moonAgeDays(long when) {
+        double synodic = 29.53058867;
+        double days = (when - 947182440000L) / 86400000.0;
+        double age = days % synodic;
+        return age < 0 ? age + synodic : age;
+    }
+    String moonName(double age) {
+        if (age < 1.8) return "Lua nova";
+        if (age < 5.5) return "Lua crescente";
+        if (age < 9.2) return "Quarto crescente";
+        if (age < 12.9) return "Gibosa crescente";
+        if (age < 16.6) return "Lua cheia";
+        if (age < 20.3) return "Gibosa minguante";
+        if (age < 24.0) return "Quarto minguante";
+        if (age < 27.7) return "Lua minguante";
+        return "Lua nova";
+    }
+    String moonLabel() {
+        double age = moonAgeDays(System.currentTimeMillis());
+        int illum = (int) Math.round(50 * (1 - Math.cos(2 * Math.PI * age / 29.53058867)));
+        return "☾ " + moonName(age) + " · " + illum + "% iluminada";
+    }
+
+    void showMoonCalendar() {
+        StringBuilder s = new StringBuilder();
+        s.append(moonLabel()).append("\n\nPróximas viradas de fase:\n");
+        SimpleDateFormat f = new SimpleDateFormat("dd/MM (EEE)", new Locale("pt", "BR"));
+        double[] marks = {0, 7.38, 14.77, 22.15};
+        String[] names = {"Lua nova — plantar intenções", "Quarto crescente — agir",
+                "Lua cheia — colher e celebrar", "Quarto minguante — limpar e soltar"};
+        long now = System.currentTimeMillis();
+        List<long[]> events = new ArrayList<>();
+        for (int d = 0; d < 62; d++) {
+            long t = now + d * 86400000L;
+            double a0 = moonAgeDays(t), a1 = moonAgeDays(t + 86400000L);
+            for (int i = 0; i < 4; i++)
+                if ((a0 < marks[i] && a1 >= marks[i]) || (marks[i] == 0 && a1 < a0))
+                    events.add(new long[]{t + 86400000L, i});
+        }
+        Collections.sort(events, (a, b) -> Long.compare(a[0], b[0]));
+        for (int i = 0; i < Math.min(6, events.size()); i++)
+            s.append("• ").append(f.format(new Date(events.get(i)[0])))
+             .append(" — ").append(names[(int) events.get(i)[1]]).append("\n");
+        s.append("\nFundo do acervo muda com a fase (Ajustes).");
+        new AlertDialog.Builder(this).setTitle("☾ Calendário lunar")
+                .setMessage(s.toString()).setPositiveButton("Fechar", null).show();
+    }
+
+    // trava com digital/senha do próprio aparelho (sem senha nova para decorar)
+    void askCredential(boolean onlyPrivate) {
+        KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+        if (km == null || !km.isDeviceSecure()) {
+            sessionUnlocked = true;
+            Toast.makeText(this, "Este aparelho não tem digital nem senha de tela, então a trava não tem o que pedir. Configure a tela de bloqueio do Android para usar.",
+                    Toast.LENGTH_LONG).show();
+            render();
+            return;
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            try {
+                BiometricPrompt prompt = new BiometricPrompt.Builder(this)
+                        .setTitle("Acervo Esotérico")
+                        .setSubtitle(onlyPrivate ? "Liberar livros privados" : "Desbloquear o acervo")
+                        .setNegativeButton("Usar senha do aparelho", getMainExecutor(), (d, w) -> {
+                            Intent i = km.createConfirmDeviceCredentialIntent("Acervo Esotérico", "Confirme para entrar");
+                            if (i != null) startActivityForResult(i, onlyPrivate ? REQ_CREDENTIAL_PRIVATE : REQ_CREDENTIAL);
+                        }).build();
+                prompt.authenticate(new CancellationSignal(), getMainExecutor(),
+                        new BiometricPrompt.AuthenticationCallback() {
+                            @Override public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult r) {
+                                sessionUnlocked = true;
+                                render(); refreshStatus(); remindStoppedBook();
+                            }
+                            @Override public void onAuthenticationError(int code, CharSequence msg) {
+                                if (!onlyPrivate) {
+                                    Intent i = km.createConfirmDeviceCredentialIntent("Acervo Esotérico", "Confirme para entrar");
+                                    if (i != null) startActivityForResult(i, REQ_CREDENTIAL);
+                                }
+                            }
+                        });
+                return;
+            } catch (Exception ignored) {}
+        }
+        Intent i = km.createConfirmDeviceCredentialIntent("Acervo Esotérico", "Confirme para entrar");
+        if (i != null) startActivityForResult(i, onlyPrivate ? REQ_CREDENTIAL_PRIVATE : REQ_CREDENTIAL);
+        else sessionUnlocked = true;
+    }
+
+    void remindStoppedBook() {
+        try {
+            String today = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
+            if (today.equals(prefs.getString("remindedDay", ""))) return;
+            long week = 7L * 86400000L;
+            for (Book b : books) {
+                if (b.status == 1 && b.lastRead > 0
+                        && System.currentTimeMillis() - b.lastRead > week && !b.priv) {
+                    long days = (System.currentTimeMillis() - b.lastRead) / 86400000L;
+                    prefs.edit().putString("remindedDay", today).apply();
+                    new AlertDialog.Builder(this).setTitle("☾ Um livro espera por você")
+                            .setMessage("\"" + b.title + "\" está parado há " + days + " dias"
+                                    + (b.pageCount > 0 ? ", na página " + (b.page + 1) + " de " + b.pageCount : "")
+                                    + ". Retomar de onde parou?")
+                            .setPositiveButton("Continuar lendo", (x, y) -> openBook(b))
+                            .setNegativeButton("Depois", null).show();
+                    return;
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    void addReadingMinutes(long mins) {
+        if (mins <= 0) return;
+        String key = "min_" + new SimpleDateFormat("yyyy-MM", Locale.US).format(new Date());
+        prefs.edit().putLong(key, prefs.getLong(key, 0) + mins).apply();
+    }
+    long monthMinutes() {
+        String key = "min_" + new SimpleDateFormat("yyyy-MM", Locale.US).format(new Date());
+        return prefs.getLong(key, 0);
+    }
+
+    void shareMonthlyReport() {
+        int read = 0, reading = 0, pages = 0;
+        for (Book b : books) {
+            if (b.status == 2) read++;
+            if (b.status == 1) reading++;
+            pages += Math.max(0, b.page);
+        }
+        List<Book> top = new ArrayList<>(books);
+        Collections.sort(top, (a, b) -> Integer.compare(b.opens, a.opens));
+        String mes = new SimpleDateFormat("MMMM 'de' yyyy", new Locale("pt", "BR")).format(new Date());
+        StringBuilder s = new StringBuilder();
+        s.append("☾ Acervo Esotérico — relatório de ").append(mes).append("\n\n");
+        s.append("Tempo de leitura no mês: ").append(monthMinutes()).append(" min\n");
+        s.append("Livros no acervo: ").append(books.size())
+         .append(" · Lidos: ").append(read).append(" · Lendo: ").append(reading).append("\n");
+        s.append("Páginas avançadas: ").append(pages)
+         .append(" · Sequência: ").append(streak()).append(" dia(s)\n");
+        s.append("Meta do ano: ").append(read).append(" de ").append(prefs.getInt("goal", 12)).append("\n");
+        s.append(moonLabel()).append("\n");
+        if (!top.isEmpty() && top.get(0).opens > 0) {
+            s.append("\nMais relidos:\n");
+            for (int i = 0; i < Math.min(5, top.size()) && top.get(i).opens > 0; i++)
+                s.append(i + 1).append(". ").append(top.get(i).title)
+                 .append(" (").append(top.get(i).opens).append(" aberturas)\n");
+        }
+        Intent i = new Intent(Intent.ACTION_SEND);
+        i.setType("text/plain");
+        i.putExtra(Intent.EXTRA_SUBJECT, "Acervo Esotérico — relatório mensal");
+        i.putExtra(Intent.EXTRA_TEXT, s.toString());
+        startActivity(Intent.createChooser(i, "Compartilhar relatório"));
+    }
+
+    // ---------- estudo ----------
+    void showStudyMenu() {
+        String[] items = {"📓 Diário de práticas", "🌙 Registro de sonhos", "🕯 Fichas de ritual",
+                "Correspondências por tradição", "Trilha de estudo guiada",
+                "Quiz do acervo", "Cartões de memória (glossário)"};
+        new AlertDialog.Builder(this).setTitle("Estudo").setItems(items, (d, w) -> {
+            if (w == 0) showEntries("journal", "📓 Diário de práticas", false);
+            else if (w == 1) showEntries("dreams", "🌙 Registro de sonhos", false);
+            else if (w == 2) showEntries("rituals", "🕯 Fichas de ritual", true);
+            else if (w == 3) showCorrespondences();
+            else if (w == 4) showTrail();
+            else if (w == 5) startQuiz(0, 0);
+            else showFlashcard(0);
+        }).show();
+    }
+
+    JSONArray loadEntries(String key) {
+        try { return new JSONArray(prefs.getString(key, "[]")); }
+        catch (Exception e) { return new JSONArray(); }
+    }
+    void saveEntries(String key, JSONArray arr) {
+        prefs.edit().putString(key, arr.toString()).apply();
+    }
+
+    void showEntries(String key, String title, boolean ritual) {
+        JSONArray arr = loadEntries(key);
+        ScrollView sv = new ScrollView(this);
+        LinearLayout lay = new LinearLayout(this);
+        lay.setOrientation(LinearLayout.VERTICAL);
+        lay.setPadding(40, 24, 40, 24);
+        lay.setBackgroundColor(BG);
+        sv.addView(lay);
+        if (arr.length() == 0)
+            lay.addView(tv("Nada registrado ainda. Toque em Novo registro.", 15, MUTED));
+        for (int i = arr.length() - 1; i >= 0; i--) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) continue;
+            lay.addView(tv(o.optString("date", "") + " — " + o.optString("title", ""), 16, GOLD));
+            String body = o.optString("body", "");
+            if (!body.isEmpty()) lay.addView(tv(body, 14, TEXT));
+            final int idx = i;
+            Button del = ghost("Apagar este registro");
+            del.setOnClickListener(v -> {
+                JSONArray a2 = loadEntries(key);
+                JSONArray out = new JSONArray();
+                for (int j = 0; j < a2.length(); j++) if (j != idx) out.put(a2.opt(j));
+                saveEntries(key, out);
+                Toast.makeText(this, "Registro apagado.", Toast.LENGTH_SHORT).show();
+            });
+            lay.addView(del);
+        }
+        AlertDialog d = new AlertDialog.Builder(this).setTitle(title).setView(sv)
+                .setPositiveButton("Novo registro", (x, y) -> addEntry(key, title, ritual))
+                .setNegativeButton("Fechar", null).create();
+        d.show();
+    }
+
+    void addEntry(String key, String title, boolean ritual) {
+        LinearLayout lay = new LinearLayout(this);
+        lay.setOrientation(LinearLayout.VERTICAL);
+        lay.setPadding(40, 24, 40, 8);
+        EditText t = new EditText(this);
+        t.setHint(ritual ? "Nome do ritual" : "Título");
+        lay.addView(t);
+        EditText body = new EditText(this);
+        body.setHint(ritual ? "Materiais, passos e resultado" : "Escreva aqui…");
+        body.setMinLines(4);
+        lay.addView(body);
+        if (key.equals("journal") && !books.isEmpty()) {
+            Book last = null;
+            for (Book b : books) if (last == null || b.lastRead > last.lastRead) last = b;
+            if (last != null && last.lastRead > 0)
+                body.setHint("Prática de hoje… (livro em leitura: " + last.title + ")");
+        }
+        new AlertDialog.Builder(this).setTitle(title + " — novo").setView(lay)
+                .setPositiveButton("Salvar", (x, y) -> {
+                    try {
+                        JSONArray arr = loadEntries(key);
+                        JSONObject o = new JSONObject();
+                        o.put("date", new SimpleDateFormat("dd/MM/yyyy", Locale.US).format(new Date()));
+                        o.put("title", t.getText().toString().trim().isEmpty()
+                                ? "Sem título" : t.getText().toString().trim());
+                        o.put("body", body.getText().toString().trim());
+                        arr.put(o);
+                        saveEntries(key, arr);
+                        Toast.makeText(this, "Registrado.", Toast.LENGTH_SHORT).show();
+                        showEntries(key, title, ritual);
+                    } catch (Exception ignored) {}
+                }).setNegativeButton("Cancelar", null).show();
+    }
+
+    void showCorrespondences() {
+        String[][] rows = {
+            {"Goétia", "Planeta: Saturno/Marte · Elemento: Fogo · Cor: vermelho e preto · Erva: arruda · Dia: terça/sábado"},
+            {"Tarot e Baralho", "Planeta: Mercúrio · Elemento: Ar · Cor: roxo e dourado · Erva: lavanda · Dia: quarta"},
+            {"Bruxaria e Wicca", "Planeta: Lua/Vênus · Elemento: Terra e Água · Cor: verde e prata · Erva: alecrim · Dia: segunda/sexta"},
+            {"Xamanismo", "Planeta: Terra · Elemento: os quatro · Cor: turquesa e ocre · Erva: sálvia · Dia: todos, ao amanhecer"},
+            {"São Cipriano", "Planeta: Saturno · Elemento: Terra · Cor: preto e dourado · Erva: guiné · Dia: sábado"},
+            {"Livro das Sombras", "Planeta: Lua · Elemento: Água · Cor: prata e azul-noite · Erva: artemísia · Dia: segunda"},
+            {"Esoterismo", "Planeta: Júpiter · Elemento: Éter · Cor: dourado · Erva: louro · Dia: quinta"},
+        };
+        String[] names = new String[rows.length];
+        for (int i = 0; i < rows.length; i++) names[i] = rows[i][0];
+        new AlertDialog.Builder(this).setTitle("Correspondências").setItems(names, (d, w) ->
+            new AlertDialog.Builder(this).setTitle(rows[w][0])
+                    .setMessage(rows[w][1] + "\n\nCorrespondências tradicionais de referência — confira sempre no livro que você está estudando.")
+                    .setPositiveButton("Fechar", null).show()).show();
+    }
+
+    void showTrail() {
+        String[][] trails = {
+            {"Goétia", "Ler a introdução e a história", "Conhecer os selos e hierarquias", "Montar o círculo e proteções", "Primeiro ritual simples registrado", "Diário de resultados por 30 dias"},
+            {"Tarot e Baralho", "Conhecer os arcanos maiores", "Arcanos menores por naipe", "Tiragem de 3 cartas diária", "Leitura para outra pessoa", "Diário de tiragens por 30 dias"},
+            {"Bruxaria e Wicca", "Roda do ano e sabás", "Montar o altar", "Primeiro feitiço simples", "Livro das Sombras iniciado", "Um sabá celebrado e registrado"},
+            {"Xamanismo", "Respiração e centramento", "Animal de poder", "Jornada guiada registrada", "Trabalho com os elementos", "Diário de jornadas por 30 dias"},
+        };
+        String[] names = new String[trails.length];
+        for (int i = 0; i < trails.length; i++) names[i] = trails[i][0];
+        new AlertDialog.Builder(this).setTitle("Trilha de estudo").setItems(names, (d, w) -> {
+            String[] steps = trails[w];
+            Set<String> done = new HashSet<>(prefs.getStringSet("trail_" + w, new HashSet<>()));
+            String[] labels = new String[steps.length - 1];
+            boolean[] checked = new boolean[steps.length - 1];
+            for (int i = 1; i < steps.length; i++) {
+                labels[i - 1] = steps[i];
+                checked[i - 1] = done.contains(String.valueOf(i));
+            }
+            new AlertDialog.Builder(this).setTitle("Trilha: " + steps[0])
+                    .setMultiChoiceItems(labels, checked, (dd, which, isChecked) -> {
+                        if (isChecked) done.add(String.valueOf(which + 1));
+                        else done.remove(String.valueOf(which + 1));
+                    })
+                    .setPositiveButton("Salvar progresso", (x, y) ->
+                        prefs.edit().putStringSet("trail_" + w, done).apply())
+                    .setNegativeButton("Fechar", null).show();
+        }).show();
+    }
+
+    static final String[][] GLOSSARY = {
+        {"Goétia", "Arte de invocar espíritos, descrita na Chave Menor de Salomão."},
+        {"Sigilo", "Símbolo que concentra uma intenção ou representa um espírito."},
+        {"Arcano", "Carta do tarô; os maiores contam a jornada do Louco."},
+        {"Sabá", "Festa da Roda do Ano na Wicca, ligada às estações."},
+        {"Livro das Sombras", "Diário pessoal de feitiços, rituais e resultados."},
+        {"Egrégora", "Forma-pensamento coletiva criada por um grupo."},
+        {"Banimento", "Ritual de limpeza e proteção do espaço."},
+        {"Correspondência", "Ligação simbólica entre planeta, cor, erva, dia e intenção."},
+        {"Animal de poder", "Espírito aliado em forma animal, no xamanismo."},
+        {"Lenormand", "Baralho cigano de 36 cartas, leitura direta e prática."},
+    };
+
+    void showFlashcard(int idx) {
+        if (idx >= GLOSSARY.length) {
+            Toast.makeText(this, "Cartões terminados. Volte amanhã para fixar.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        Set<String> known = new HashSet<>(prefs.getStringSet("flashKnown", new HashSet<>()));
+        new AlertDialog.Builder(this)
+                .setTitle("Cartão " + (idx + 1) + " de " + GLOSSARY.length
+                        + (known.contains(GLOSSARY[idx][0]) ? " · já sei ✓" : ""))
+                .setMessage(GLOSSARY[idx][0] + "\n\nToque em Virar para ver o significado.")
+                .setPositiveButton("Virar", (x, y) ->
+                    new AlertDialog.Builder(this).setTitle(GLOSSARY[idx][0])
+                            .setMessage(GLOSSARY[idx][1])
+                            .setPositiveButton("Já sei ✓", (a, b2) -> {
+                                known.add(GLOSSARY[idx][0]);
+                                prefs.edit().putStringSet("flashKnown", known).apply();
+                                showFlashcard(idx + 1);
+                            })
+                            .setNegativeButton("Ainda não", (a, b2) -> showFlashcard(idx + 1))
+                            .show())
+                .setNegativeButton("Parar", null).show();
+    }
+
+    void startQuiz(int q, int score) {
+        // perguntas do glossário + do próprio acervo
+        List<String[]> qs = new ArrayList<>();
+        for (String[] g : GLOSSARY) qs.add(g);
+        Collections.shuffle(qs, new Random(new SimpleDateFormat("yyyyMMdd", Locale.US).format(new Date()).hashCode()));
+        int totalQ = Math.min(5, qs.size());
+        if (q >= totalQ) {
+            new AlertDialog.Builder(this).setTitle("Quiz do acervo")
+                    .setMessage("Você acertou " + score + " de " + totalQ + "."
+                            + (score == totalQ ? "\nPerfeito. O grimório aprova. ☾" : "\nReleia os cartões de memória e tente de novo amanhã."))
+                    .setPositiveButton("Fechar", null).show();
+            return;
+        }
+        String[] item = qs.get(q);
+        List<String> opts = new ArrayList<>();
+        opts.add(item[1]);
+        Random r = new Random(item[0].hashCode() + q);
+        while (opts.size() < 3) {
+            String cand = GLOSSARY[r.nextInt(GLOSSARY.length)][1];
+            if (!opts.contains(cand)) opts.add(cand);
+        }
+        Collections.shuffle(opts, r);
+        new AlertDialog.Builder(this)
+                .setTitle("Quiz " + (q + 1) + "/" + totalQ + " — o que é " + item[0] + "?")
+                .setItems(opts.toArray(new String[0]), (d, w) -> {
+                    boolean ok = opts.get(w).equals(item[1]);
+                    Toast.makeText(this, ok ? "Certo! ✓" : "Não foi dessa vez.", Toast.LENGTH_SHORT).show();
+                    startQuiz(q + 1, score + (ok ? 1 : 0));
+                }).show();
+    }
+
+    // ---------- desejos e apresentação ----------
+    void showWishlist() {
+        JSONArray arr = loadEntries("wishlist");
+        ScrollView sv = new ScrollView(this);
+        LinearLayout lay = new LinearLayout(this);
+        lay.setOrientation(LinearLayout.VERTICAL);
+        lay.setPadding(40, 24, 40, 24);
+        lay.setBackgroundColor(BG);
+        sv.addView(lay);
+        if (arr.length() == 0)
+            lay.addView(tv("Nenhum livro desejado ainda.", 15, MUTED));
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) continue;
+            lay.addView(tv("☾ " + o.optString("title", ""), 16, GOLD));
+            if (!o.optString("body", "").isEmpty())
+                lay.addView(tv(o.optString("body", ""), 14, MUTED));
+            final int idx = i;
+            Button del = ghost("Tirar da lista");
+            del.setOnClickListener(v -> {
+                JSONArray a2 = loadEntries("wishlist");
+                JSONArray out = new JSONArray();
+                for (int j = 0; j < a2.length(); j++) if (j != idx) out.put(a2.opt(j));
+                saveEntries("wishlist", out);
+                Toast.makeText(this, "Tirado da lista de desejos.", Toast.LENGTH_SHORT).show();
+            });
+            lay.addView(del);
+        }
+        new AlertDialog.Builder(this).setTitle("Lista de desejos").setView(sv)
+                .setPositiveButton("Adicionar livro", (x, y) -> addEntry("wishlist", "Lista de desejos", false))
+                .setNegativeButton("Fechar", null).show();
+    }
+
+    void presentationMode(int idx) {
+        List<Book> vis = visibleBooks();
+        if (vis.isEmpty()) {
+            Toast.makeText(this, "Nenhum livro para apresentar nesse filtro.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (idx >= vis.size()) idx = 0;
+        Book b = vis.get(idx);
+        LinearLayout lay = new LinearLayout(this);
+        lay.setOrientation(LinearLayout.VERTICAL);
+        lay.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
+        lay.setPadding(40, 30, 40, 30);
+        lay.setBackgroundColor(BG);
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        File cover = coverFile(b);
+        if (cover.exists()) iv.setImageBitmap(BitmapFactory.decodeFile(cover.getPath()));
+        else iv.setBackgroundColor(CARD);
+        lay.addView(iv, new LinearLayout.LayoutParams(520, 730));
+        TextView t = tv(b.title, 22, accentFor(b.cat));
+        t.setGravity(android.view.Gravity.CENTER);
+        lay.addView(t);
+        TextView meta = tv(b.cat + (b.pageCount > 0 ? " · " + b.pageCount + " páginas" : "")
+                + " · " + STATUS[b.status], 15, MUTED);
+        meta.setGravity(android.view.Gravity.CENTER);
+        lay.addView(meta);
+        final int next = idx + 1;
+        AlertDialog d = new AlertDialog.Builder(this).setView(lay)
+                .setPositiveButton(next < vis.size() ? "Próximo ▶" : "Recomeçar", (x, y) -> presentationMode(next))
+                .setNegativeButton("Fechar", null).create();
+        lay.setOnClickListener(v -> { d.dismiss(); presentationMode(next); });
+        d.show();
+    }
+
+    // ---------- som ambiente gerado no aparelho (chuva/biblioteca) ----------
+    void toggleAmbient() {
+        if (ambientOn) stopAmbient();
+        else startAmbient();
+    }
+    void startAmbient() {
+        try {
+            int rate = 22050;
+            int minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT);
+            ambientTrack = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setSampleRate(rate)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                    .setBufferSizeInBytes(Math.max(minBuf, rate))
+                    .setTransferMode(AudioTrack.MODE_STREAM).build();
+            ambientOn = true;
+            ambientTrack.play();
+            new Thread(() -> {
+                Random r = new Random();
+                short[] buf = new short[2048];
+                double last = 0;
+                while (ambientOn && ambientTrack != null) {
+                    for (int i = 0; i < buf.length; i++) {
+                        double white = r.nextDouble() * 2 - 1;
+                        last = last * 0.96 + white * 0.04; // ruído marrom suave, tipo chuva
+                        buf[i] = (short) (last * 9000);
+                    }
+                    try { ambientTrack.write(buf, 0, buf.length); }
+                    catch (Exception e) { break; }
+                }
+            }).start();
+            Toast.makeText(this, "Som ambiente ligado: chuva suave gerada no aparelho.", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            ambientOn = false;
+            Toast.makeText(this, "Som ambiente não abriu neste aparelho.", Toast.LENGTH_LONG).show();
+        }
+    }
+    void stopAmbient() {
+        ambientOn = false;
+        try {
+            if (ambientTrack != null) { ambientTrack.stop(); ambientTrack.release(); }
+        } catch (Exception ignored) {}
+        ambientTrack = null;
+    }
+
     @Override protected void onDestroy() {
+        stopAmbient();
         super.onDestroy();
         if (tts != null) { tts.stop(); tts.shutdown(); }
         File[] fs = getCacheDir().listFiles();
