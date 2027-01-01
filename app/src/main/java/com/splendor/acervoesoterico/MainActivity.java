@@ -77,7 +77,10 @@ import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-// Acervo Esotérico v1.8.0 — bloco das 300: velocidade/meta diária, olhos
+// Acervo Esotérico v1.9.0 — reorganização: navegação fixa embaixo
+// (Acervo, Ler, Mesa do praticante, Diário, Estudo, Ajustes), uma tela
+// por vez, busca global, voltar sempre visível, cartões limpos.
+// Base v1.8.0 — bloco das 300: velocidade/meta diária, olhos
 // (luz azul, contraste, inverter, cortar margens), acessibilidade,
 // prática (meditação, sino, respiração, mantras, altar, vela, tiragens,
 // sincronicidades, gratidão, datas de poder, horas planetárias, checklist),
@@ -105,6 +108,11 @@ public class MainActivity extends Activity {
     final ExecutorService ex = Executors.newSingleThreadExecutor();
     final Handler ui = new Handler(Looper.getMainLooper());
     LinearLayout list;
+    LinearLayout sectionBox, navBox;
+    int section = 0;
+    final List<Integer> navHistory = new ArrayList<>();
+    static final String[] SECTIONS = {"Acervo", "Ler", "Mesa", "Diário", "Estudo", "Ajustes"};
+    static final String[] SECTION_ICONS = {"☾", "▸", "✦", "✎", "✧", "⚙"};
     TextView status;
     EditText search;
     Spinner cats, statusFilter, sortSpinner;
@@ -231,103 +239,277 @@ public class MainActivity extends Activity {
         return sp;
     }
 
-    void buildUi() {
-        ScrollView sv = new ScrollView(this);
+    int bgColor() {
         int bg = BG;
         if (prefs != null && prefs.getBoolean("moonBg", true)) {
             double age = moonAgeDays(System.currentTimeMillis());
             double illum = 0.5 * (1 - Math.cos(2 * Math.PI * age / 29.53058867));
-            int lift = (int) (illum * 22); // lua cheia clareia o grimório um pouco
+            int lift = (int) (illum * 22);
             bg = Color.rgb(Math.min(255, Color.red(BG) + lift),
                     Math.min(255, Color.green(BG) + lift / 2),
                     Math.min(255, Color.blue(BG) + lift));
         }
-        if (prefs.getBoolean("hourColors", true)) bg = tintByHourAndSeason(bg);
-        sv.setBackgroundColor(bg);
+        if (prefs != null && prefs.getBoolean("hourColors", true)) bg = tintByHourAndSeason(bg);
+        return bg;
+    }
+
+    // Casca fixa: topo limpo + busca global, uma seção por vez no meio,
+    // navegação fixa embaixo. Nada de tudo empilhado numa rolagem só.
+    void buildUi() {
+        String query = search == null ? "" : search.getText().toString();
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(36, 48, 36, 36);
-        sv.addView(root);
-        root.addView(tv("☾  ACERVO ESOTÉRICO", 26, GOLD));
-        root.addView(tv(moonLabel() + "  ·  " + seasonLabel() + "  ·  " + hourLabel()
-                + (prefs.getBoolean("visitor", false) ? "  ·  Modo visitante (sem anotações nem privados)" : ""), 14, MUTED));
-        root.addView(tv("Seus livros ficam no Drive. Guarde no celular só os que você quiser ler sem baixar.", 15, MUTED));
-        status = tv("", 14, TEXT);
-        status.setPadding(0, 24, 0, 12);
-        root.addView(status);
-        LinearLayout row1 = new LinearLayout(this);
-        Button add = btn("Adicionar livros");
-        add.setOnClickListener(v -> pickPdfs());
-        Button carta = ghost("☾ Carta do dia");
-        carta.setOnClickListener(v -> cartaDoDia());
-        row1.addView(add, new LinearLayout.LayoutParams(0, -2, 1));
-        row1.addView(carta, new LinearLayout.LayoutParams(0, -2, 1));
-        root.addView(row1);
-        LinearLayout row2 = new LinearLayout(this);
-        Button stats = ghost("Estatísticas");
-        stats.setOnClickListener(v -> showStats());
-        int viewMode = prefs.getInt("viewMode", prefs.getBoolean("grid", false) ? 1 : 0);
-        Button view = ghost(viewMode == 0 ? "Ver em grade" : viewMode == 1 ? "Ver lombadas" : "Ver em lista");
-        view.setOnClickListener(v -> {
-            int next = (prefs.getInt("viewMode", 0) + 1) % 3;
-            prefs.edit().putInt("viewMode", next).putBoolean("grid", next == 1).apply();
-            buildUi(); updateCats(); render(); refreshStatus();
-        });
-        Button settings = ghost("Ajustes");
-        settings.setOnClickListener(v -> showSettings());
-        row2.addView(stats, new LinearLayout.LayoutParams(0, -2, 1));
-        row2.addView(view, new LinearLayout.LayoutParams(0, -2, 1));
-        row2.addView(settings, new LinearLayout.LayoutParams(0, -2, 1));
-        root.addView(row2);
-        LinearLayout rowStudy = new LinearLayout(this);
-        Button study = ghost("Estudo");
-        study.setOnClickListener(v -> showStudyMenu());
-        Button moon = ghost("☾ Lua");
-        moon.setOnClickListener(v -> showMoonCalendar());
-        Button wish = ghost("Desejos");
-        wish.setOnClickListener(v -> showWishlist());
-        Button present = ghost("Apresentar");
-        present.setOnClickListener(v -> presentationMode(0));
-        Button practice = ghost("Prática");
-        practice.setOnClickListener(v -> showPracticeMenu());
-        Button organize = ghost("Organizar");
-        organize.setOnClickListener(v -> showOrganizeMenu());
-        rowStudy.addView(study, new LinearLayout.LayoutParams(0, -2, 1));
-        rowStudy.addView(moon, new LinearLayout.LayoutParams(0, -2, 1));
-        rowStudy.addView(wish, new LinearLayout.LayoutParams(0, -2, 1));
-        rowStudy.addView(present, new LinearLayout.LayoutParams(0, -2, 1));
-        if (!prefs.getBoolean("simpleMode", false)) root.addView(rowStudy);
-        LinearLayout rowPractice = new LinearLayout(this);
-        rowPractice.addView(practice, new LinearLayout.LayoutParams(0, -2, 1));
-        rowPractice.addView(organize, new LinearLayout.LayoutParams(0, -2, 1));
-        if (!prefs.getBoolean("simpleMode", false)) root.addView(rowPractice);
+        root.setBackgroundColor(bgColor());
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setPadding(dp(16), dp(14), dp(16), dp(8));
+        LinearLayout titleRow = new LinearLayout(this);
+        Button back = ghost("‹ Voltar");
+        back.setOnClickListener(v -> goBack());
+        titleRow.addView(back, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView title = tv("☾ ACERVO ESOTÉRICO", 20, GOLD);
+        title.setGravity(android.view.Gravity.CENTER);
+        titleRow.addView(title, new LinearLayout.LayoutParams(0, -2, 2));
+        Button addTop = btn("+ Livros");
+        addTop.setOnClickListener(v -> pickPdfs());
+        titleRow.addView(addTop, new LinearLayout.LayoutParams(0, -2, 1));
+        header.addView(titleRow);
+        header.addView(tv(moonLabel() + "  ·  " + seasonLabel() + "  ·  " + hourLabel()
+                + (prefs.getBoolean("visitor", false) ? "  ·  visitante" : ""), 13, MUTED));
         search = new EditText(this);
-        search.setHint("Buscar título, autor, etiqueta ou estante");
+        search.setHint("Buscar no acervo: título, autor, etiqueta, estante");
         search.setTextColor(TEXT); search.setHintTextColor(MUTED);
+        search.setSingleLine(true);
+        if (!query.isEmpty()) search.setText(query);
         search.addTextChangedListener(new TextWatcher() {
-            public void afterTextChanged(Editable e) { render(); }
+            public void afterTextChanged(Editable e) {
+                if (section != 0) showSection(0, true); else render();
+            }
             public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             public void onTextChanged(CharSequence s, int a, int b, int c) {}
         });
-        root.addView(search);
-        cats = new Spinner(this);
-        cats.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            public void onItemSelected(AdapterView<?> p, View v, int i, long id) { render(); }
-            public void onNothingSelected(AdapterView<?> p) {}
-        });
-        if (!prefs.getBoolean("simpleMode", false)) root.addView(cats);
-        LinearLayout row3 = new LinearLayout(this);
-        statusFilter = spinner(new String[]{"Todos os status", "Quero ler", "Lendo", "Lido", "Abandonado",
-                "★ Favoritos", "Fila de leitura", "Guardados no celular"});
-        sortSpinner = spinner(new String[]{"Ordenar: título", "Ordenar: última leitura", "Ordenar: páginas",
-                "Ordenar: estrelas", "Ordenar: adicionados", "Ordenar: mais relidos", "Ordenar: espaço"});
-        row3.addView(statusFilter, new LinearLayout.LayoutParams(0, -2, 1));
-        row3.addView(sortSpinner, new LinearLayout.LayoutParams(0, -2, 1));
-        if (!prefs.getBoolean("simpleMode", false)) root.addView(row3);
+        header.addView(search);
+        root.addView(header);
+
+        ScrollView sv = new ScrollView(this);
+        sectionBox = new LinearLayout(this);
+        sectionBox.setOrientation(LinearLayout.VERTICAL);
+        sectionBox.setPadding(dp(16), dp(8), dp(16), dp(24));
+        sv.addView(sectionBox);
+        root.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        navBox = new LinearLayout(this);
+        navBox.setOrientation(LinearLayout.HORIZONTAL);
+        navBox.setBackgroundColor(CARD);
+        navBox.setPadding(dp(4), dp(6), dp(4), dp(10));
+        for (int i = 0; i < SECTIONS.length; i++) {
+            final int idx = i;
+            Button b = ghost(SECTION_ICONS[i] + "\n" + SECTIONS[i]);
+            b.setTextSize(11 * fontScale());
+            b.setPadding(dp(2), dp(8), dp(2), dp(8));
+            if (i == section) { b.setBackgroundColor(GOLD); b.setTextColor(0xFF1A1025); }
+            b.setOnClickListener(v -> showSection(idx, true));
+            navBox.addView(b, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        root.addView(navBox);
+        setContentView(root);
+        showSection(section, false);
+    }
+
+    void goBack() {
+        if (!navHistory.isEmpty()) showSection(navHistory.remove(navHistory.size() - 1), false);
+        else if (section != 0) showSection(0, false);
+        else Toast.makeText(this, "Você já está no Acervo. ☾", Toast.LENGTH_SHORT).show();
+    }
+
+    @Override public void onBackPressed() {
+        if (section != 0 || !navHistory.isEmpty()) goBack();
+        else super.onBackPressed();
+    }
+
+    void showSection(int idx, boolean pushHistory) {
+        if (sectionBox == null) return;
+        if (pushHistory && idx != section) navHistory.add(section);
+        section = idx;
+        // realça a aba atual sem reconstruir a casca
+        if (navBox != null) for (int i = 0; i < navBox.getChildCount(); i++) {
+            Button b = (Button) navBox.getChildAt(i);
+            if (i == section) { b.setBackgroundColor(GOLD); b.setTextColor(0xFF1A1025); }
+            else { b.setBackgroundColor(CARD); b.setTextColor(GOLD); }
+        }
+        sectionBox.removeAllViews();
+        switch (idx) {
+            case 1: buildReadSection(); break;
+            case 2: buildMesaSection(); break;
+            case 3: buildDiarySection(); break;
+            case 4: buildStudySection(); break;
+            case 5: buildSettingsSection(); break;
+            default: buildAcervoSection(); break;
+        }
+    }
+
+    TextView sectionTitle(String s) {
+        TextView t = tv(s, 22, GOLD);
+        t.setPadding(0, dp(6), 0, dp(10));
+        return t;
+    }
+
+    // cartão limpo de menu: título + uma linha dizendo o que é
+    void menuCard(String title, String sub, Runnable action) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackgroundColor(CARD);
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.setMargins(0, dp(5), 0, dp(5));
+        card.setLayoutParams(lp);
+        card.addView(tv(title, 17, TEXT));
+        if (sub != null && !sub.isEmpty()) card.addView(tv(sub, 13, MUTED));
+        card.setOnClickListener(v -> action.run());
+        sectionBox.addView(card);
+    }
+
+    Book lastReadingBook() {
+        Book best = null;
+        for (Book b : books) {
+            if (b.priv && (!sessionUnlocked || prefs.getBoolean("visitor", false))) continue;
+            if (b.page <= 0 && b.status != 1) continue;
+            if (best == null || b.lastRead > best.lastRead) best = b;
+        }
+        return best;
+    }
+
+    void buildAcervoSection() {
+        sectionBox.addView(sectionTitle("Acervo"));
+        // abrir e já ver: lua, continuar lendo, carta do dia
+        menuCard("☾ " + moonLabel(), seasonLabel() + " · " + hourLabel() + " · toque para o calendário lunar",
+                () -> showMoonCalendar());
+        Book cont = lastReadingBook();
+        if (cont != null) {
+            final Book c = cont;
+            menuCard("▸ Continuar lendo", c.title + (c.pageCount > 0
+                    ? " · página " + (c.page + 1) + " de " + c.pageCount : ""), () -> openBook(c));
+        }
+        LinearLayout row = new LinearLayout(this);
+        Button carta = btn("☾ Carta do dia");
+        carta.setOnClickListener(v -> cartaDoDia());
+        Button add = ghost("Adicionar livros");
+        add.setOnClickListener(v -> pickPdfs());
+        row.addView(carta, new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(add, new LinearLayout.LayoutParams(0, -2, 1));
+        sectionBox.addView(row);
+        status = tv("", 14, TEXT);
+        status.setPadding(0, dp(10), 0, dp(4));
+        sectionBox.addView(status);
+        if (!prefs.getBoolean("simpleMode", false)) {
+            cats = new Spinner(this);
+            cats.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                public void onItemSelected(AdapterView<?> p, View v, int i, long id) { render(); }
+                public void onNothingSelected(AdapterView<?> p) {}
+            });
+            sectionBox.addView(cats);
+            LinearLayout row3 = new LinearLayout(this);
+            statusFilter = spinner(new String[]{"Todos os status", "Quero ler", "Lendo", "Lido", "Abandonado",
+                    "★ Favoritos", "Fila de leitura", "Guardados no celular"});
+            sortSpinner = spinner(new String[]{"Ordenar: título", "Ordenar: última leitura", "Ordenar: páginas",
+                    "Ordenar: estrelas", "Ordenar: adicionados", "Ordenar: mais relidos", "Ordenar: espaço"});
+            row3.addView(statusFilter, new LinearLayout.LayoutParams(0, -2, 1));
+            row3.addView(sortSpinner, new LinearLayout.LayoutParams(0, -2, 1));
+            sectionBox.addView(row3);
+            int vm = prefs.getInt("viewMode", prefs.getBoolean("grid", false) ? 1 : 0);
+            Button view = ghost(vm == 0 ? "Ver em grade de capas" : vm == 1 ? "Ver lombadas" : "Ver em lista");
+            view.setOnClickListener(v -> {
+                int next = (prefs.getInt("viewMode", 0) + 1) % 3;
+                prefs.edit().putInt("viewMode", next).putBoolean("grid", next == 1).apply();
+                showSection(0, false);
+            });
+            sectionBox.addView(view);
+        }
         list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
-        root.addView(list);
-        setContentView(sv);
+        sectionBox.addView(list);
+        updateCats(); render(); refreshStatus();
+    }
+
+    void buildReadSection() {
+        sectionBox.addView(sectionTitle("Ler"));
+        menuCard("☾ Carta do dia", "Um livro e uma página sorteados pela data", () -> cartaDoDia());
+        List<Book> reading = new ArrayList<>(), queue = new ArrayList<>(), recent = new ArrayList<>();
+        for (Book b : books) {
+            if (b.priv && (!sessionUnlocked || prefs.getBoolean("visitor", false))) continue;
+            if (b.status == 1 || b.page > 0) reading.add(b);
+            if (b.queue) queue.add(b);
+            if (b.lastRead > 0) recent.add(b);
+        }
+        Collections.sort(reading, (a, b) -> Long.compare(b.lastRead, a.lastRead));
+        Collections.sort(recent, (a, b) -> Long.compare(b.lastRead, a.lastRead));
+        sectionBox.addView(tv("Continuar lendo", 18, GOLD));
+        if (reading.isEmpty()) sectionBox.addView(tv("Nada em leitura ainda. Abra um livro no Acervo.", 15, MUTED));
+        for (Book b : reading) sectionBox.addView(cardView(b, false));
+        sectionBox.addView(tv("Fila de leitura", 18, GOLD));
+        if (queue.isEmpty()) sectionBox.addView(tv("Fila vazia. Marque um livro nos Detalhes.", 15, MUTED));
+        for (Book b : queue) sectionBox.addView(cardView(b, false));
+        sectionBox.addView(tv("Recentes", 18, GOLD));
+        int n = 0;
+        for (Book b : recent) { if (n++ >= 5) break; sectionBox.addView(cardView(b, false)); }
+        if (recent.isEmpty()) sectionBox.addView(tv("Nenhum livro aberto ainda.", 15, MUTED));
+        menuCard("Apresentar o acervo", "Capa grande e título, toque para o próximo", () -> presentationMode(0));
+    }
+
+    void buildMesaSection() {
+        sectionBox.addView(sectionTitle("Mesa do praticante"));
+        menuCard("☾ " + moonLabel(), "Calendário lunar e próximas viradas", () -> showMoonCalendar());
+        menuCard("♄ Horas planetárias", "Regente da hora e do dia", () -> showPlanetaryHours());
+        menuCard("☾ Datas de poder", "Sabbats e luas que vêm aí", () -> showPowerDates());
+        menuCard("☾ Carta do dia", "Tiragem rápida do acervo", () -> cartaDoDia());
+        menuCard("🃏 Tiragem de 3 cartas", "Salva com data para conferir depois", () -> drawSpread());
+        menuCard("🕯 Altar virtual", "Monte e salve seu altar", () -> virtualAltar());
+        menuCard("🔥 Vela virtual", "Com intenção guardada", () -> virtualCandle());
+        menuCard("🧘 Meditação", "Cronômetro com sino no início e no fim", () -> meditationTimer());
+        menuCard("🌬 Respiração guiada", "4·4·4·4", () -> guidedBreathing());
+        menuCard("📿 Contador de mantras", "Meta de 108, total guardado", () -> mantraCounter());
+        menuCard("🔔 Sino tibetano", "Toque avulso", () -> { playBell();
+            Toast.makeText(this, "🔔 Sino tocado.", Toast.LENGTH_SHORT).show(); });
+        menuCard("✓ Checklist de ritual", "Preparo salvo", () -> ritualChecklist());
+        menuCard("Som ambiente", ambientOn ? "Chuva suave ligada — toque para desligar"
+                : "Chuva suave gerada no aparelho", () -> { toggleAmbient(); showSection(2, false); });
+    }
+
+    void buildDiarySection() {
+        sectionBox.addView(sectionTitle("Diário"));
+        menuCard("📓 Diário de práticas", "Intenção, prática e resultado", () -> showEntries("journal", "📓 Diário de práticas", false));
+        menuCard("🌙 Registro de sonhos", "Símbolos e o que ficou", () -> showEntries("dreams", "🌙 Registro de sonhos", false));
+        menuCard("🕯 Fichas de ritual", "Materiais, passos e desfecho", () -> showEntries("rituals", "🕯 Fichas de ritual", true));
+        menuCard("✨ Sincronicidades", "Sinais que se repetem", () -> showEntries("synchronicities", "✨ Sincronicidades", false));
+        menuCard("🙏 Gratidão do dia", "Registro curto e diário", () -> showEntries("gratitude", "🙏 Gratidão", false));
+    }
+
+    void buildStudySection() {
+        sectionBox.addView(sectionTitle("Estudo"));
+        menuCard("Correspondências", "Por tradição, para conferir no livro", () -> showCorrespondences());
+        menuCard("Trilha de estudo guiada", "Progresso salvo", () -> showTrail());
+        menuCard("Quiz do acervo", "Cinco perguntas do glossário", () -> startQuiz(0, 0));
+        menuCard("Cartões de memória", "Glossário para fixar", () -> showFlashcard(0));
+        menuCard("Estatísticas de leitura", "Meta, velocidade, sequência e mais", () -> showStats());
+        menuCard("Organizar o acervo", "Estantes inteligentes, séries, espaço, QR", () -> showOrganizeMenu());
+        menuCard("Lista de desejos", "Livros que você quer ter", () -> showWishlist());
+        menuCard("Meu ex-libris", "Selo com seu nome", () -> showExLibris(null));
+    }
+
+    void buildSettingsSection() {
+        sectionBox.addView(sectionTitle("Ajustes"));
+        menuCard("Todos os ajustes", "Tema, leitura, trava, visitante, backup e acessibilidade",
+                () -> showSettings());
+        menuCard("Modo de leitura", prefs.getBoolean("webtoon", true)
+                ? "Webtoon, rolagem contínua — toque para página a página"
+                : "Página a página — toque para Webtoon", () -> {
+            prefs.edit().putBoolean("webtoon", !prefs.getBoolean("webtoon", true)).apply();
+            showSection(5, false);
+        });
+        menuCard("Relatório mensal", "Compartilhar sua leitura do mês", () -> shareMonthlyReport());
+        menuCard("Estatísticas", "Números do acervo e da leitura", () -> showStats());
+        sectionBox.addView(tv("Seus livros ficam no Drive. Guarde no celular só os que quiser ler sem baixar. Sem login e sem cartão.", 14, MUTED));
     }
 
     // ---------- seletor de arquivos (Drive dentro do seletor) ----------
@@ -542,7 +724,7 @@ public class MainActivity extends Activity {
     }
 
     void render() {
-        if (list == null) return;
+        if (list == null || section != 0) return;
         list.removeAllViews();
         List<Book> vis = visibleBooks();
         int vm = prefs == null ? 0 : prefs.getInt("viewMode", prefs.getBoolean("grid", false) ? 1 : 0);
