@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.ProgressDialog;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -15,18 +16,22 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
+import android.speech.tts.TextToSpeech;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.View;
+import android.view.WindowManager;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.GridLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -38,45 +43,62 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Collections;
+import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Random;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-// Acervo Esotérico v1.4.0 — sem Google Cloud, sem login, sem cartão.
-// Renan escolhe os PDFs pelo seletor de arquivos do Android (dá para abrir
-// o aplicativo do Drive dentro do seletor, entrar na pasta livros e marcar
-// vários de uma vez). O aplicativo guarda só a permissão persistente de
-// leitura dos arquivos escolhidos, o catálogo leve e as capas em miniatura.
-// O PDF NÃO fica no celular por padrão: ao ler, é copiado para cache
-// temporário pelo provedor do Drive e apagado ao fechar. Se Renan tocar
-// "Guardar no celular", a cópia fica no armazenamento do app e abre direto,
-// sem baixar; desmarcando, a cópia é apagada e volta a ler pelo Drive.
+// Acervo Esotérico v1.5.0 — pacote das 50 funções que cabem no Android.
+// Sem Google Cloud, sem login, sem cartão: seletor de arquivos do Android
+// (Drive dentro do seletor), capinhas leves, guardar no celular opcional,
+// progresso salvo, marcadores, anotações, favoritos, fila, status, estrelas,
+// etiquetas, estantes, ordenar/filtrar/buscar, histórico, estatísticas,
+// meta anual, grade/lista, temas, modos de leitura, zoom, tela acesa,
+// voz em português, duplicados, backup/exportar e carta do dia.
 public class MainActivity extends Activity {
-    static final int BG = 0xFF120A18, CARD = 0xFF20142E, GOLD = 0xFFD4AF37,
-            TEXT = 0xFFF3EAD8, MUTED = 0xFFB9A8C9;
-    static final int REQ_PICK_PDFS = 11;
+    static final int REQ_PICK_PDFS = 11, REQ_EXPORT = 12, REQ_IMPORT = 13;
+    static final String[] STATUS = {"Quero ler", "Lendo", "Lido", "Abandonado"};
+    // temas: 0 ameixa, 1 sépia, 2 preto puro
+    int BG = 0xFF120A18, CARD = 0xFF20142E, GOLD = 0xFFD4AF37, TEXT = 0xFFF3EAD8, MUTED = 0xFFB9A8C9;
 
     final ExecutorService ex = Executors.newSingleThreadExecutor();
     final Handler ui = new Handler(Looper.getMainLooper());
     LinearLayout list;
     TextView status;
     EditText search;
-    Spinner cats;
+    Spinner cats, statusFilter, sortSpinner;
     String updateUrl = "";
+    SharedPreferences prefs;
+    TextToSpeech tts;
+    boolean ttsReady = false;
 
     static class Book {
-        String uri, name, title, cat;
-        long size;
-        int page, pageCount;
+        String uri, name, title, cat, tags = "", shelf = "";
+        long size, lastRead = 0, added = System.currentTimeMillis();
+        int page, pageCount, status = 0, stars = 0;
+        boolean fav = false, queue = false;
+        JSONArray bookmarks = new JSONArray(); // {page, name}
+        JSONObject notes = new JSONObject();   // "page" -> texto
         Book(String uri, String name, long size) {
             this.uri = uri; this.name = name; this.size = size;
             this.title = name.replaceAll("(?i)\\.pdf$", "").replace('_', ' ').trim();
             this.cat = categorize(title);
         }
         String id() { return Integer.toHexString(uri.hashCode()); }
+        String starsLabel() {
+            StringBuilder s = new StringBuilder();
+            for (int i = 0; i < 5; i++) s.append(i < stars ? "★" : "☆");
+            return s.toString();
+        }
     }
     final List<Book> books = new ArrayList<>();
 
@@ -93,14 +115,27 @@ public class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        prefs = getSharedPreferences("acervo", MODE_PRIVATE);
+        applyTheme(prefs.getInt("theme", 0));
         loadConfig();
         buildUi();
         loadCatalog();
         checkUpdate();
+        tts = new TextToSpeech(this, st -> {
+            if (st == TextToSpeech.SUCCESS) {
+                int r = tts.setLanguage(new Locale("pt", "BR"));
+                ttsReady = r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED;
+            }
+        });
         if (books.isEmpty())
-            status.setText("Toque em Adicionar livros, abra o Drive no seletor, entre na pasta Livros e marque os PDFs. Sem login e sem cartão: os livros continuam no Drive.");
-        else
-            status.setText(books.size() + " livro(s) no acervo. " + savedSummary());
+            status.setText("Toque em Adicionar livros, abra o Drive no seletor, entre na pasta Livros e marque os PDFs. Sem login e sem cartão.");
+        else refreshStatus();
+    }
+
+    void applyTheme(int t) {
+        if (t == 1) { BG = 0xFF241A10; CARD = 0xFF38281A; GOLD = 0xFFE0B36A; TEXT = 0xFFF7EBD3; MUTED = 0xFFC9B08A; }
+        else if (t == 2) { BG = 0xFF000000; CARD = 0xFF141414; GOLD = 0xFFD4AF37; TEXT = 0xFFFFFFFF; MUTED = 0xFFAAAAAA; }
+        else { BG = 0xFF120A18; CARD = 0xFF20142E; GOLD = 0xFFD4AF37; TEXT = 0xFFF3EAD8; MUTED = 0xFFB9A8C9; }
     }
 
     void loadConfig() {
@@ -127,6 +162,21 @@ public class MainActivity extends Activity {
         b.setText(s); b.setTextColor(0xFF1A1025); b.setBackgroundColor(GOLD);
         return b;
     }
+    Button ghost(String s) {
+        Button b = btn(s); b.setBackgroundColor(CARD); b.setTextColor(GOLD);
+        return b;
+    }
+    Spinner spinner(String[] items) {
+        Spinner sp = new Spinner(this);
+        ArrayAdapter<String> a = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, items);
+        a.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        sp.setAdapter(a);
+        sp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(AdapterView<?> p, View v, int i, long id) { render(); }
+            public void onNothingSelected(AdapterView<?> p) {}
+        });
+        return sp;
+    }
 
     void buildUi() {
         ScrollView sv = new ScrollView(this);
@@ -140,11 +190,30 @@ public class MainActivity extends Activity {
         status = tv("", 14, TEXT);
         status.setPadding(0, 24, 0, 12);
         root.addView(status);
+        LinearLayout row1 = new LinearLayout(this);
         Button add = btn("Adicionar livros");
         add.setOnClickListener(v -> pickPdfs());
-        root.addView(add);
+        Button carta = ghost("☾ Carta do dia");
+        carta.setOnClickListener(v -> cartaDoDia());
+        row1.addView(add, new LinearLayout.LayoutParams(0, -2, 1));
+        row1.addView(carta, new LinearLayout.LayoutParams(0, -2, 1));
+        root.addView(row1);
+        LinearLayout row2 = new LinearLayout(this);
+        Button stats = ghost("Estatísticas");
+        stats.setOnClickListener(v -> showStats());
+        Button view = ghost(prefs.getBoolean("grid", false) ? "Ver em lista" : "Ver em grade");
+        view.setOnClickListener(v -> {
+            prefs.edit().putBoolean("grid", !prefs.getBoolean("grid", false)).apply();
+            buildUi(); updateCats(); render(); refreshStatus();
+        });
+        Button settings = ghost("Ajustes");
+        settings.setOnClickListener(v -> showSettings());
+        row2.addView(stats, new LinearLayout.LayoutParams(0, -2, 1));
+        row2.addView(view, new LinearLayout.LayoutParams(0, -2, 1));
+        row2.addView(settings, new LinearLayout.LayoutParams(0, -2, 1));
+        root.addView(row2);
         search = new EditText(this);
-        search.setHint("Buscar livro ou autor");
+        search.setHint("Buscar título, autor, etiqueta ou estante");
         search.setTextColor(TEXT); search.setHintTextColor(MUTED);
         search.addTextChangedListener(new TextWatcher() {
             public void afterTextChanged(Editable e) { render(); }
@@ -158,56 +227,63 @@ public class MainActivity extends Activity {
             public void onNothingSelected(AdapterView<?> p) {}
         });
         root.addView(cats);
+        LinearLayout row3 = new LinearLayout(this);
+        statusFilter = spinner(new String[]{"Todos os status", "Quero ler", "Lendo", "Lido", "Abandonado",
+                "★ Favoritos", "Fila de leitura", "Guardados no celular"});
+        sortSpinner = spinner(new String[]{"Ordenar: título", "Ordenar: última leitura", "Ordenar: páginas",
+                "Ordenar: estrelas", "Ordenar: adicionados"});
+        row3.addView(statusFilter, new LinearLayout.LayoutParams(0, -2, 1));
+        row3.addView(sortSpinner, new LinearLayout.LayoutParams(0, -2, 1));
+        root.addView(row3);
         list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
         root.addView(list);
         setContentView(sv);
     }
 
-    // ---------- seletor de arquivos do Android (Storage Access Framework) ----------
+    // ---------- seletor de arquivos (Drive dentro do seletor) ----------
     void pickPdfs() {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("application/pdf");
         i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         startActivityForResult(i, REQ_PICK_PDFS);
     }
 
     @Override protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
-        if (req != REQ_PICK_PDFS || res != RESULT_OK || data == null) return;
+        if (res != RESULT_OK || data == null) return;
+        if (req == REQ_EXPORT && data.getData() != null) { writeBackup(data.getData()); return; }
+        if (req == REQ_IMPORT && data.getData() != null) { readBackup(data.getData()); return; }
+        if (req != REQ_PICK_PDFS) return;
         List<Uri> uris = new ArrayList<>();
         if (data.getClipData() != null) {
             for (int i = 0; i < data.getClipData().getItemCount(); i++)
                 uris.add(data.getClipData().getItemAt(i).getUri());
-        } else if (data.getData() != null) {
-            uris.add(data.getData());
-        }
+        } else if (data.getData() != null) uris.add(data.getData());
         if (uris.isEmpty()) return;
-        int added = 0;
+        int added = 0, dup = 0;
         List<Book> fresh = new ArrayList<>();
         for (Uri uri : uris) {
             try {
-                // Permissão persistente: o aplicativo continua podendo ler
-                // este arquivo nas próximas aberturas, sem login nenhum.
-                getContentResolver().takePersistableUriPermission(
-                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
             } catch (Exception ignored) {}
             String name = displayName(uri);
             if (name == null) name = "Livro sem nome.pdf";
+            long size = displaySize(uri);
+            // detectar duplicado: mesmo arquivo, ou mesmo nome+tamanho
             boolean exists = false;
-            for (Book b : books) if (b.uri.equals(uri.toString())) exists = true;
-            if (!exists) {
-                Book b = new Book(uri.toString(), name, displaySize(uri));
-                books.add(b); fresh.add(b); added++;
-            }
+            for (Book b : books)
+                if (b.uri.equals(uri.toString()) || (b.name.equalsIgnoreCase(name) && size > 0 && b.size == size))
+                    exists = true;
+            if (exists) { dup++; continue; }
+            Book b = new Book(uri.toString(), name, size);
+            books.add(b); fresh.add(b); added++;
         }
-        sortBooks(); saveCatalog(); updateCats(); render();
-        status.setText(added > 0
-                ? added + " livro(s) adicionado(s). Gerando as capas…"
-                : "Esses livros já estavam no acervo.");
+        saveCatalog(); updateCats(); render(); refreshStatus();
+        if (added > 0) status.setText(added + " livro(s) adicionado(s)" + (dup > 0 ? ", " + dup + " duplicado(s) ignorado(s)" : "") + ". Gerando as capas…");
+        else status.setText(dup > 0 ? "Duplicado(s) detectado(s): esses livros já estavam no acervo." : "Nada adicionado.");
         if (!fresh.isEmpty()) makeCovers(fresh);
     }
 
@@ -220,7 +296,6 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
         return null;
     }
-
     long displaySize(Uri uri) {
         try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
             if (c != null && c.moveToFirst()) {
@@ -231,61 +306,78 @@ public class MainActivity extends Activity {
         return 0;
     }
 
-    // ---------- catálogo leve: permissão + nome/categoria, nada de PDF ----------
+    // ---------- catálogo ----------
     File catalogFile() { return new File(getFilesDir(), "catalog-saf.json"); }
     File coverFile(Book b) {
         File d = new File(getCacheDir(), "covers"); d.mkdirs();
         return new File(d, b.id() + ".jpg");
     }
-
     File savedFile(Book b) {
         File d = new File(getFilesDir(), "books"); d.mkdirs();
         return new File(d, b.id() + ".pdf");
     }
     boolean isSaved(Book b) { return savedFile(b).exists() && savedFile(b).length() > 0; }
-    long savedTotal() { long t=0; for (Book b: books) if (isSaved(b)) t += savedFile(b).length(); return t; }
-    int savedCount() { int n=0; for (Book b: books) if (isSaved(b)) n++; return n; }
+    long savedTotal() { long t = 0; for (Book b : books) if (isSaved(b)) t += savedFile(b).length(); return t; }
+    int savedCount() { int n = 0; for (Book b : books) if (isSaved(b)) n++; return n; }
     String savedSummary() {
         int n = savedCount();
         return n == 0 ? "Nenhum livro guardado no celular."
             : n + " livro(s) guardado(s) no celular, ocupando " + sizeLabel(savedTotal()) + ".";
     }
-    void refreshStatus() { status.setText(books.size() + " livro(s) no acervo. " + savedSummary()); }
+    void refreshStatus() {
+        if (status != null) status.setText(books.size() + " livro(s) no acervo. " + savedSummary());
+    }
+
+    JSONObject bookJson(Book b) throws Exception {
+        JSONObject o = new JSONObject();
+        o.put("uri", b.uri); o.put("name", b.name); o.put("size", b.size);
+        o.put("page", b.page); o.put("pageCount", b.pageCount);
+        o.put("status", b.status); o.put("stars", b.stars);
+        o.put("fav", b.fav); o.put("queue", b.queue);
+        o.put("tags", b.tags); o.put("shelf", b.shelf);
+        o.put("lastRead", b.lastRead); o.put("added", b.added);
+        o.put("bookmarks", b.bookmarks); o.put("notes", b.notes);
+        return o;
+    }
+    Book bookFromJson(JSONObject o) throws Exception {
+        Book b = new Book(o.getString("uri"), o.getString("name"), o.optLong("size", 0));
+        b.page = o.optInt("page", 0); b.pageCount = o.optInt("pageCount", 0);
+        b.status = o.optInt("status", 0); b.stars = o.optInt("stars", 0);
+        b.fav = o.optBoolean("fav", false); b.queue = o.optBoolean("queue", false);
+        b.tags = o.optString("tags", ""); b.shelf = o.optString("shelf", "");
+        b.lastRead = o.optLong("lastRead", 0); b.added = o.optLong("added", System.currentTimeMillis());
+        b.bookmarks = o.optJSONArray("bookmarks"); if (b.bookmarks == null) b.bookmarks = new JSONArray();
+        b.notes = o.optJSONObject("notes"); if (b.notes == null) b.notes = new JSONObject();
+        return b;
+    }
 
     void loadCatalog() {
         try {
             if (!catalogFile().exists()) { updateCats(); render(); return; }
             JSONArray arr = new JSONArray(readAll(new FileInputStream(catalogFile())));
             books.clear();
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject o = arr.getJSONObject(i);
-                Book bk = new Book(o.getString("uri"), o.getString("name"), o.optLong("size", 0));
-                bk.page = o.optInt("page", 0); bk.pageCount = o.optInt("pageCount", 0);
-                books.add(bk);
-            }
-            sortBooks(); updateCats(); render();
+            for (int i = 0; i < arr.length(); i++) books.add(bookFromJson(arr.getJSONObject(i)));
+            updateCats(); render();
         } catch (Exception e) { updateCats(); render(); }
     }
 
     void saveCatalog() {
         try {
             JSONArray arr = new JSONArray();
-            for (Book b : books) {
-                JSONObject o = new JSONObject();
-                o.put("uri", b.uri); o.put("name", b.name); o.put("size", b.size); o.put("page", b.page); o.put("pageCount", b.pageCount);
-                arr.put(o);
-            }
+            for (Book b : books) arr.put(bookJson(b));
             FileOutputStream o = new FileOutputStream(catalogFile());
             o.write(arr.toString().getBytes("UTF-8")); o.close();
         } catch (Exception ignored) {}
     }
 
-    void sortBooks() { Collections.sort(books, (a, b) -> a.title.compareToIgnoreCase(b.title)); }
-
     void updateCats() {
+        if (cats == null) return;
         TreeSet<String> s = new TreeSet<>();
-        s.add("Todas as categorias");
-        for (Book b : books) s.add(b.cat);
+        s.add("Todas as categorias e estantes");
+        for (Book b : books) {
+            s.add(b.cat);
+            if (!b.shelf.isEmpty()) s.add("Estante: " + b.shelf);
+        }
         ArrayAdapter<String> a = new ArrayAdapter<>(this,
                 android.R.layout.simple_spinner_item, new ArrayList<>(s));
         a.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
@@ -298,58 +390,205 @@ public class MainActivity extends Activity {
         return String.format("%.1f MB", bytes / 1048576.0);
     }
 
+    List<Book> visibleBooks() {
+        String q = search == null ? "" : search.getText().toString().toLowerCase();
+        String c = cats == null || cats.getSelectedItem() == null ? "" : cats.getSelectedItem().toString();
+        int sf = statusFilter == null ? 0 : statusFilter.getSelectedItemPosition();
+        List<Book> out = new ArrayList<>();
+        for (Book b : books) {
+            if (!q.isEmpty() && !(b.title.toLowerCase().contains(q) || b.tags.toLowerCase().contains(q)
+                    || b.shelf.toLowerCase().contains(q) || b.cat.toLowerCase().contains(q))) continue;
+            if (c.startsWith("Estante: ")) { if (!b.shelf.equals(c.substring(9))) continue; }
+            else if (!c.startsWith("Todas") && !b.cat.equals(c)) continue;
+            if (sf >= 1 && sf <= 4 && b.status != sf - 1) continue;
+            if (sf == 5 && !b.fav) continue;
+            if (sf == 6 && !b.queue) continue;
+            if (sf == 7 && !isSaved(b)) continue;
+            out.add(b);
+        }
+        int sort = sortSpinner == null ? 0 : sortSpinner.getSelectedItemPosition();
+        Collections.sort(out, (a, b) -> {
+            switch (sort) {
+                case 1: return Long.compare(b.lastRead, a.lastRead);
+                case 2: return Integer.compare(b.pageCount, a.pageCount);
+                case 3: return Integer.compare(b.stars, a.stars);
+                case 4: return Long.compare(b.added, a.added);
+                default: return a.title.compareToIgnoreCase(b.title);
+            }
+        });
+        return out;
+    }
+
     void render() {
         if (list == null) return;
         list.removeAllViews();
-        String q = search.getText().toString().toLowerCase();
-        String c = cats.getSelectedItem() == null ? "" : cats.getSelectedItem().toString();
-        int shown = 0;
-        for (Book b : books) {
-            if (!q.isEmpty() && !b.title.toLowerCase().contains(q)) continue;
-            if (!c.startsWith("Todas") && !b.cat.equals(c)) continue;
-            shown++;
-            LinearLayout card = new LinearLayout(this);
-            card.setOrientation(LinearLayout.HORIZONTAL);
-            card.setBackgroundColor(CARD);
-            card.setPadding(20, 20, 20, 20);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-            lp.setMargins(0, 12, 0, 12);
-            card.setLayoutParams(lp);
+        List<Book> vis = visibleBooks();
+        if (prefs != null && prefs.getBoolean("grid", false)) renderGrid(vis);
+        else for (Book b : vis) list.addView(cardView(b, false));
+        if (vis.isEmpty())
+            list.addView(tv(books.isEmpty()
+                    ? "Nenhum livro ainda. Toque em Adicionar livros e escolha os PDFs da pasta Livros pelo Drive."
+                    : "Nenhum livro encontrado nesse filtro.", 16, MUTED));
+    }
+
+    void renderGrid(List<Book> vis) {
+        GridLayout g = new GridLayout(this);
+        g.setColumnCount(3);
+        for (Book b : vis) {
+            LinearLayout cell = new LinearLayout(this);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setPadding(8, 12, 8, 12);
             ImageView iv = new ImageView(this);
             iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
             File cover = coverFile(b);
             if (cover.exists()) iv.setImageBitmap(BitmapFactory.decodeFile(cover.getPath()));
-            else iv.setBackgroundColor(0xFF2B1B40);
-            card.addView(iv, new LinearLayout.LayoutParams(150, 210));
-            LinearLayout col = new LinearLayout(this);
-            col.setOrientation(LinearLayout.VERTICAL);
-            col.setPadding(24, 0, 0, 0);
-            col.addView(tv(b.title, 18, TEXT));
-            col.addView(tv(b.cat + (b.size > 0 ? " · " + sizeLabel(b.size) : ""), 14, GOLD));
-            if (isSaved(b)) col.addView(tv("✓ Guardado no celular · " + sizeLabel(savedFile(b).length()), 14, GOLD));
-            if (b.pageCount > 0 && b.page > 0) col.addView(tv("Parou na página " + (b.page+1) + " de " + b.pageCount, 14, MUTED));
-            Button read = btn(b.page > 0 ? "Continuar lendo · página " + (b.page+1) : (isSaved(b) ? "Ler no app (sem baixar)" : "Ler no app"));
-            read.setOnClickListener(v -> openBook(b));
-            col.addView(read);
-            Button keep = btn(isSaved(b) ? "✓ Guardado no celular — tocar para tirar" : "Guardar no celular");
-            if (isSaved(b)) { keep.setBackgroundColor(CARD); keep.setTextColor(GOLD); }
-            keep.setOnClickListener(v -> toggleSaved(b));
-            col.addView(keep);
-            card.addView(col, new LinearLayout.LayoutParams(0, -2, 1));
-            card.setOnLongClickListener(v -> {
-                new AlertDialog.Builder(this)
-                        .setTitle("Tirar do acervo?")
-                        .setMessage("\"" + b.title + "\" sai do catálogo. O arquivo continua no seu Drive.")
-                        .setPositiveButton("Tirar", (x, y) -> removeBook(b))
-                        .setNegativeButton("Cancelar", null).show();
-                return true;
-            });
-            list.addView(card);
+            else iv.setBackgroundColor(CARD);
+            cell.addView(iv, new LinearLayout.LayoutParams(320, 450));
+            TextView t = tv((b.fav ? "★ " : "") + b.title, 13, TEXT);
+            t.setMaxLines(2);
+            cell.addView(t);
+            if (b.pageCount > 0 && b.page > 0)
+                cell.addView(tv("pág. " + (b.page + 1) + "/" + b.pageCount, 12, MUTED));
+            cell.setOnClickListener(v -> openBook(b));
+            cell.setOnLongClickListener(v -> { showDetails(b); return true; });
+            g.addView(cell);
         }
-        if (shown == 0)
-            list.addView(tv(books.isEmpty()
-                    ? "Nenhum livro ainda. Toque em Adicionar livros e escolha os PDFs da pasta Livros pelo Drive."
-                    : "Nenhum livro encontrado nessa busca.", 16, MUTED));
+        list.addView(g);
+    }
+
+    View cardView(Book b, boolean compact) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setBackgroundColor(CARD);
+        card.setPadding(20, 20, 20, 20);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.setMargins(0, 12, 0, 12);
+        card.setLayoutParams(lp);
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        File cover = coverFile(b);
+        if (cover.exists()) iv.setImageBitmap(BitmapFactory.decodeFile(cover.getPath()));
+        else iv.setBackgroundColor(0xFF2B1B40);
+        card.addView(iv, new LinearLayout.LayoutParams(150, 210));
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(24, 0, 0, 0);
+        col.addView(tv((b.fav ? "★ " : "") + b.title, 18, TEXT));
+        String meta = b.cat + (b.size > 0 ? " · " + sizeLabel(b.size) : "") + " · " + STATUS[b.status];
+        if (b.stars > 0) meta += " · " + b.starsLabel();
+        if (!b.shelf.isEmpty()) meta += " · Estante: " + b.shelf;
+        if (b.queue) meta += " · na fila";
+        col.addView(tv(meta, 14, GOLD));
+        if (!b.tags.isEmpty()) col.addView(tv("Etiquetas: " + b.tags, 13, MUTED));
+        if (isSaved(b)) col.addView(tv("✓ Guardado no celular · " + sizeLabel(savedFile(b).length()), 14, GOLD));
+        if (b.pageCount > 0 && b.page > 0) {
+            int pct = (int) (100.0 * (b.page + 1) / b.pageCount);
+            col.addView(tv("Parou na página " + (b.page + 1) + " de " + b.pageCount + " (" + pct + "%)", 14, MUTED));
+        }
+        LinearLayout row = new LinearLayout(this);
+        Button read = btn(b.page > 0 ? "Continuar lendo · pág. " + (b.page + 1) : "Ler no app");
+        read.setOnClickListener(v -> openBook(b));
+        Button fav = ghost(b.fav ? "★" : "☆");
+        fav.setOnClickListener(v -> { b.fav = !b.fav; saveCatalog(); render(); });
+        Button det = ghost("Detalhes");
+        det.setOnClickListener(v -> showDetails(b));
+        row.addView(read, new LinearLayout.LayoutParams(0, -2, 2));
+        row.addView(fav, new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(det, new LinearLayout.LayoutParams(0, -2, 1));
+        col.addView(row);
+        Button keep = btn(isSaved(b) ? "✓ Guardado no celular — tocar para tirar" : "Guardar no celular");
+        if (isSaved(b)) { keep.setBackgroundColor(CARD); keep.setTextColor(GOLD); }
+        keep.setOnClickListener(v -> toggleSaved(b));
+        col.addView(keep);
+        card.addView(col, new LinearLayout.LayoutParams(0, -2, 1));
+        card.setOnLongClickListener(v -> { showDetails(b); return true; });
+        return card;
+    }
+
+    // ---------- detalhes: status, estrelas, etiquetas, estante, fila ----------
+    void showDetails(Book b) {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout lay = new LinearLayout(this);
+        lay.setOrientation(LinearLayout.VERTICAL);
+        lay.setPadding(40, 30, 40, 30);
+        lay.setBackgroundColor(BG);
+        sv.addView(lay);
+        lay.addView(tv(b.title, 20, GOLD));
+        lay.addView(tv(b.cat + (b.pageCount > 0 ? " · " + b.pageCount + " páginas" : "")
+                + (b.size > 0 ? " · " + sizeLabel(b.size) : ""), 14, MUTED));
+        // status
+        lay.addView(tv("Status", 15, TEXT));
+        Spinner st = new Spinner(this);
+        ArrayAdapter<String> sa = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, STATUS);
+        sa.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        st.setAdapter(sa); st.setSelection(b.status);
+        lay.addView(st);
+        // estrelas
+        lay.addView(tv("Avaliação", 15, TEXT));
+        final int[] stars = {b.stars};
+        TextView starTv = tv(b.starsLabel(), 28, GOLD);
+        LinearLayout starRow = new LinearLayout(this);
+        for (int i = 1; i <= 5; i++) {
+            final int v = i;
+            Button sb = ghost(String.valueOf(i));
+            sb.setOnClickListener(x -> { stars[0] = v; Book tmp = new Book(b.uri, b.name, b.size); tmp.stars = v; starTv.setText(tmp.starsLabel()); });
+            starRow.addView(sb, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        lay.addView(starTv); lay.addView(starRow);
+        // etiquetas e estante
+        lay.addView(tv("Etiquetas (separadas por vírgula)", 15, TEXT));
+        EditText tags = new EditText(this); tags.setText(b.tags); tags.setTextColor(TEXT);
+        lay.addView(tags);
+        lay.addView(tv("Estante", 15, TEXT));
+        EditText shelf = new EditText(this); shelf.setText(b.shelf); shelf.setTextColor(TEXT);
+        shelf.setHint("Ex.: Goétia, Tarô, Wicca");
+        lay.addView(shelf);
+        final boolean[] fav = {b.fav}, queue = {b.queue};
+        Button favB = ghost(b.fav ? "★ Favorito — tocar para tirar" : "☆ Marcar favorito");
+        favB.setOnClickListener(v -> { fav[0] = !fav[0]; favB.setText(fav[0] ? "★ Favorito — tocar para tirar" : "☆ Marcar favorito"); });
+        lay.addView(favB);
+        Button qB = ghost(b.queue ? "Na fila de leitura — tocar para tirar" : "Adicionar à fila de leitura");
+        qB.setOnClickListener(v -> { queue[0] = !queue[0]; qB.setText(queue[0] ? "Na fila de leitura — tocar para tirar" : "Adicionar à fila de leitura"); });
+        lay.addView(qB);
+        // marcadores e anotações
+        if (b.bookmarks.length() > 0) {
+            lay.addView(tv("Marcadores", 15, TEXT));
+            for (int i = 0; i < b.bookmarks.length(); i++) {
+                JSONObject m = b.bookmarks.optJSONObject(i);
+                if (m == null) continue;
+                final int pg = m.optInt("page", 0);
+                Button mb = ghost("🔖 pág. " + (pg + 1) + " — " + m.optString("name", ""));
+                mb.setOnClickListener(v -> { b.page = pg; saveCatalog(); openBook(b); });
+                lay.addView(mb);
+            }
+        }
+        if (b.notes.length() > 0) {
+            lay.addView(tv("Anotações", 15, TEXT));
+            JSONArray keys = b.notes.names();
+            if (keys != null) for (int i = 0; i < keys.length(); i++) {
+                String k = keys.optString(i);
+                lay.addView(tv("pág. " + (Integer.parseInt(k) + 1) + ": " + b.notes.optString(k), 14, MUTED));
+            }
+        }
+        Button remove = ghost("Tirar do acervo");
+        lay.addView(remove);
+        AlertDialog d = new AlertDialog.Builder(this).setView(sv)
+                .setPositiveButton("Salvar", (x, y) -> {
+                    b.status = st.getSelectedItemPosition();
+                    b.stars = stars[0]; b.fav = fav[0]; b.queue = queue[0];
+                    b.tags = tags.getText().toString().trim();
+                    b.shelf = shelf.getText().toString().trim();
+                    saveCatalog(); updateCats(); render();
+                })
+                .setNegativeButton("Cancelar", null).create();
+        remove.setOnClickListener(v -> {
+            d.dismiss();
+            new AlertDialog.Builder(this).setTitle("Tirar do acervo?")
+                    .setMessage("\"" + b.title + "\" sai do catálogo. O arquivo continua no seu Drive.")
+                    .setPositiveButton("Tirar", (x, y) -> removeBook(b))
+                    .setNegativeButton("Cancelar", null).show();
+        });
+        d.show();
     }
 
     void removeBook(Book b) {
@@ -357,14 +596,12 @@ public class MainActivity extends Activity {
         coverFile(b).delete();
         savedFile(b).delete();
         try {
-            getContentResolver().releasePersistableUriPermission(
-                    Uri.parse(b.uri), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            getContentResolver().releasePersistableUriPermission(Uri.parse(b.uri), Intent.FLAG_GRANT_READ_URI_PERMISSION);
         } catch (Exception ignored) {}
-        saveCatalog(); updateCats(); render();
-        status.setText("Livro tirado do acervo e do celular. O arquivo continua no Drive.");
+        saveCatalog(); updateCats(); render(); refreshStatus();
     }
 
-    // ---------- guardar no celular, só quando Renan quiser ----------
+    // ---------- guardar no celular ----------
     void toggleSaved(Book b) {
         if (isSaved(b)) {
             savedFile(b).delete();
@@ -387,13 +624,12 @@ public class MainActivity extends Activity {
                 ui.post(() -> { pd.dismiss(); render(); refreshStatus(); });
             } catch (Exception e) {
                 savedFile(b).delete();
-                ui.post(() -> { pd.dismiss(); render();
-                    status.setText("Não consegui guardar no celular: " + e.getMessage()); });
+                ui.post(() -> { pd.dismiss(); render(); status.setText("Não consegui guardar no celular: " + e.getMessage()); });
             }
         });
     }
 
-    // ---------- capas em miniatura, geradas da primeira página ----------
+    // ---------- capas ----------
     void makeCovers(List<Book> fresh) {
         ex.execute(() -> {
             int done = 0;
@@ -404,22 +640,15 @@ public class MainActivity extends Activity {
                     temp = copyToTemp(b);
                     makeCover(temp, coverFile(b));
                     done++;
-                    final int d = done;
-                    ui.post(() -> { render(); status.setText("Gerando capas… " + d + " de " + fresh.size()); });
+                    final int dd = done;
+                    ui.post(() -> { render(); status.setText("Gerando capas… " + dd + " de " + fresh.size()); });
                 } catch (Exception ignored) {
-                } finally {
-                    if (temp != null) temp.delete();
-                }
+                } finally { if (temp != null) temp.delete(); }
             }
-            ui.post(() -> {
-                render();
-                status.setText(books.size() + " livro(s) no acervo, com capa. Os PDFs continuam só no Drive.");
-            });
+            ui.post(() -> { render(); refreshStatus(); });
         });
     }
 
-    // Copia o PDF para cache temporário pelo provedor (Drive ou arquivos).
-    // Quem chama apaga o temporário ao terminar: nada fica no celular.
     File copyToTemp(Book b) throws Exception {
         File temp = new File(getCacheDir(), "reading-" + b.id() + ".pdf");
         try (InputStream in = getContentResolver().openInputStream(Uri.parse(b.uri));
@@ -447,8 +676,174 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
-    // ---------- leitura sob demanda: cache temporário, apaga ao fechar ----------
+    // ---------- histórico, estatísticas, meta, carta do dia ----------
+    void logHistory(Book b) {
+        try {
+            String day = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
+            Set<String> days = new HashSet<>(prefs.getStringSet("readDays", new HashSet<>()));
+            days.add(day);
+            String hist = prefs.getString("history", "");
+            String line = day + " · " + b.title + " · pág. " + (b.page + 1);
+            if (!hist.startsWith(line)) hist = line + "\n" + hist;
+            if (hist.length() > 4000) hist = hist.substring(0, 4000);
+            prefs.edit().putStringSet("readDays", days).putString("history", hist).apply();
+        } catch (Exception ignored) {}
+    }
+
+    int streak() {
+        Set<String> days = prefs.getStringSet("readDays", new HashSet<>());
+        SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+        Calendar c = Calendar.getInstance();
+        if (!days.contains(f.format(c.getTime()))) c.add(Calendar.DAY_OF_YEAR, -1);
+        int n = 0;
+        while (days.contains(f.format(c.getTime()))) { n++; c.add(Calendar.DAY_OF_YEAR, -1); }
+        return n;
+    }
+
+    void showStats() {
+        int read = 0, reading = 0, pages = 0, favs = 0;
+        for (Book b : books) {
+            if (b.status == 2) read++;
+            if (b.status == 1) reading++;
+            if (b.fav) favs++;
+            pages += Math.max(0, b.page);
+        }
+        int goal = prefs.getInt("goal", 12);
+        StringBuilder s = new StringBuilder();
+        s.append("Livros no acervo: ").append(books.size()).append("\n");
+        s.append("Lidos: ").append(read).append(" · Lendo: ").append(reading).append(" · Favoritos: ").append(favs).append("\n");
+        s.append("Páginas avançadas: ").append(pages).append("\n");
+        s.append("Sequência de dias lendo: ").append(streak()).append("\n");
+        s.append("Meta do ano: ").append(read).append(" de ").append(goal).append(" livros");
+        if (goal > 0) s.append(" (").append(Math.min(100, read * 100 / goal)).append("%)");
+        s.append("\n").append(savedSummary());
+        String hist = prefs.getString("history", "");
+        if (!hist.isEmpty()) s.append("\n\nHistórico recente:\n").append(hist);
+        EditText goalIn = new EditText(this);
+        goalIn.setHint("Meta de livros no ano (ex.: 12)");
+        goalIn.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        goalIn.setText(String.valueOf(goal));
+        LinearLayout lay = new LinearLayout(this);
+        lay.setOrientation(LinearLayout.VERTICAL);
+        lay.setPadding(40, 30, 40, 30);
+        lay.addView(tv(s.toString(), 15, TEXT));
+        lay.addView(tv("Meta anual", 15, GOLD));
+        lay.addView(goalIn);
+        new AlertDialog.Builder(this).setTitle("Estatísticas de leitura").setView(lay)
+                .setPositiveButton("Salvar meta", (x, y) -> {
+                    try { prefs.edit().putInt("goal", Math.max(1, Integer.parseInt(goalIn.getText().toString()))).apply(); }
+                    catch (Exception ignored) {}
+                })
+                .setNegativeButton("Fechar", null).show();
+    }
+
+    void cartaDoDia() {
+        if (books.isEmpty()) { Toast.makeText(this, "Adicione livros primeiro.", Toast.LENGTH_SHORT).show(); return; }
+        String day = new SimpleDateFormat("yyyyMMdd", Locale.US).format(new Date());
+        Random r = new Random(Long.parseLong(day));
+        Book b = books.get(r.nextInt(books.size()));
+        int pg = b.pageCount > 0 ? r.nextInt(b.pageCount) : 0;
+        new AlertDialog.Builder(this).setTitle("☾ Carta do dia")
+                .setMessage("Hoje o acervo aponta para:\n\n\"" + b.title + "\"\n"
+                        + (b.pageCount > 0 ? "Abra na página " + (pg + 1) + " de " + b.pageCount + "." : "Abra e deixe o livro escolher a página."))
+                .setPositiveButton("Abrir nessa página", (x, y) -> { if (b.pageCount > 0) { b.page = pg; saveCatalog(); } openBook(b); })
+                .setNegativeButton("Depois", null).show();
+    }
+
+    // ---------- ajustes: tema, leitura, backup ----------
+    void showSettings() {
+        String[] items = {
+            "Tema: ameixa (grimório)", "Tema: sépia", "Tema: preto puro",
+            "Modo de leitura: página a página", "Modo de leitura: rolagem (3 páginas)",
+            prefs.getBoolean("keepScreen", false) ? "Tela acesa ao ler: ligado" : "Tela acesa ao ler: desligado",
+            "Exportar backup do catálogo", "Importar backup do catálogo",
+            "Compartilhar lista de livros"
+        };
+        new AlertDialog.Builder(this).setTitle("Ajustes").setItems(items, (d, w) -> {
+            if (w <= 2) {
+                prefs.edit().putInt("theme", w).apply();
+                applyTheme(w); buildUi(); updateCats(); render(); refreshStatus();
+            } else if (w == 3) prefs.edit().putBoolean("scrollMode", false).apply();
+            else if (w == 4) prefs.edit().putBoolean("scrollMode", true).apply();
+            else if (w == 5) {
+                prefs.edit().putBoolean("keepScreen", !prefs.getBoolean("keepScreen", false)).apply();
+                Toast.makeText(this, "Tela acesa ao ler: " + (prefs.getBoolean("keepScreen", false) ? "ligado" : "desligado"), Toast.LENGTH_SHORT).show();
+            } else if (w == 6) {
+                Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("application/json");
+                i.putExtra(Intent.EXTRA_TITLE, "acervo-esoterico-backup.json");
+                startActivityForResult(i, REQ_EXPORT);
+            } else if (w == 7) {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("*/*");
+                startActivityForResult(i, REQ_IMPORT);
+            } else if (w == 8) {
+                StringBuilder s = new StringBuilder("Acervo Esotérico — meus livros\n\n");
+                for (Book b : books) s.append("• ").append(b.title).append(" (").append(b.cat).append(")\n");
+                Intent i = new Intent(Intent.ACTION_SEND);
+                i.setType("text/plain");
+                i.putExtra(Intent.EXTRA_TEXT, s.toString());
+                startActivity(Intent.createChooser(i, "Compartilhar lista"));
+            }
+        }).show();
+    }
+
+    void writeBackup(Uri uri) {
+        ex.execute(() -> {
+            try {
+                JSONArray arr = new JSONArray();
+                for (Book b : books) arr.put(bookJson(b));
+                JSONObject root = new JSONObject();
+                root.put("app", "acervo-esoterico"); root.put("books", arr);
+                try (java.io.OutputStream o = getContentResolver().openOutputStream(uri)) {
+                    o.write(root.toString(2).getBytes("UTF-8"));
+                }
+                ui.post(() -> Toast.makeText(this, "Backup exportado com " + books.size() + " livro(s).", Toast.LENGTH_LONG).show());
+            } catch (Exception e) {
+                ui.post(() -> Toast.makeText(this, "Backup falhou: " + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        });
+    }
+
+    void readBackup(Uri uri) {
+        ex.execute(() -> {
+            try {
+                String txt = readAll(getContentResolver().openInputStream(uri));
+                JSONArray arr;
+                try { arr = new JSONObject(txt).getJSONArray("books"); }
+                catch (Exception e) { arr = new JSONArray(txt); }
+                int merged = 0;
+                for (int i = 0; i < arr.length(); i++) {
+                    Book nb = bookFromJson(arr.getJSONObject(i));
+                    Book found = null;
+                    for (Book b : books) if (b.uri.equals(nb.uri) || b.name.equalsIgnoreCase(nb.name)) found = b;
+                    if (found == null) { books.add(nb); merged++; }
+                    else {
+                        found.page = Math.max(found.page, nb.page);
+                        found.status = nb.status; found.stars = nb.stars;
+                        found.fav = nb.fav; found.queue = nb.queue;
+                        found.tags = nb.tags; found.shelf = nb.shelf;
+                        found.bookmarks = nb.bookmarks; found.notes = nb.notes;
+                        merged++;
+                    }
+                }
+                final int mg = merged;
+                ui.post(() -> { saveCatalog(); updateCats(); render(); refreshStatus();
+                    Toast.makeText(this, "Backup importado: " + mg + " livro(s) mesclado(s).", Toast.LENGTH_LONG).show(); });
+            } catch (Exception e) {
+                ui.post(() -> Toast.makeText(this, "Importar backup falhou: " + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        });
+    }
+
+    // ---------- leitura ----------
     void openBook(Book b) {
+        b.lastRead = System.currentTimeMillis();
+        if (b.status == 0) b.status = 1;
+        logHistory(b);
+        saveCatalog();
         if (isSaved(b)) { showReader(b, savedFile(b), false); return; }
         ProgressDialog pd = ProgressDialog.show(this, "Abrindo livro",
                 "Buscando \"" + b.title + "\" só para esta leitura…", true, true);
@@ -458,51 +853,118 @@ public class MainActivity extends Activity {
                 if (!coverFile(b).exists()) makeCover(temp, coverFile(b));
                 ui.post(() -> { pd.dismiss(); showReader(b, temp, true); render(); });
             } catch (Exception e) {
-                ui.post(() -> {
-                    pd.dismiss();
-                    status.setText("Não consegui abrir o livro. Se ele saiu do Drive, tire do acervo segurando o cartão. (" + e.getMessage() + ")");
-                });
+                ui.post(() -> { pd.dismiss();
+                    status.setText("Não consegui abrir o livro. Se ele saiu do Drive, tire do acervo nos Detalhes. (" + e.getMessage() + ")"); });
             }
         });
     }
 
+    Bitmap renderPage(PdfRenderer r, int idx, int width) {
+        PdfRenderer.Page p = r.openPage(idx);
+        int h = Math.max(1, width * p.getHeight() / p.getWidth());
+        Bitmap bm = Bitmap.createBitmap(width, h, Bitmap.Config.ARGB_8888);
+        bm.eraseColor(Color.WHITE);
+        p.render(bm, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+        p.close();
+        return bm;
+    }
+
     void showReader(Book b, File temp, boolean deleteOnClose) {
         try {
+            if (prefs.getBoolean("keepScreen", false))
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             ParcelFileDescriptor fd = ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_ONLY);
             PdfRenderer r = new PdfRenderer(fd);
-            int[] page = {Math.min(Math.max(0, b.page), Math.max(0, r.getPageCount()-1))};
+            int[] page = {Math.min(Math.max(0, b.page), Math.max(0, r.getPageCount() - 1))};
+            float[] zoom = {1f};
             b.pageCount = r.getPageCount();
             LinearLayout lay = new LinearLayout(this);
             lay.setOrientation(LinearLayout.VERTICAL);
             lay.setBackgroundColor(BG);
             lay.addView(tv(b.title, 18, GOLD));
-            ImageView iv = new ImageView(this);
-            iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            lay.addView(iv, new LinearLayout.LayoutParams(-1, 0, 1));
-            LinearLayout row = new LinearLayout(this);
-            Button prev = btn("◀ Anterior"), next = btn("Próxima ▶");
+            ScrollView pageScroll = new ScrollView(this);
+            LinearLayout pageCol = new LinearLayout(this);
+            pageCol.setOrientation(LinearLayout.VERTICAL);
+            pageScroll.addView(pageCol);
+            lay.addView(pageScroll, new LinearLayout.LayoutParams(-1, 0, 1));
             TextView pg = tv("", 14, TEXT);
             Runnable show = () -> {
-                PdfRenderer.Page p = r.openPage(page[0]);
-                int w = 1080, h = Math.max(1, 1080 * p.getHeight() / p.getWidth());
-                Bitmap bm = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                bm.eraseColor(Color.WHITE);
-                p.render(bm, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
-                p.close();
-                iv.setImageBitmap(bm);
+                pageCol.removeAllViews();
+                int w = (int) (1080 * zoom[0]);
+                int count = prefs.getBoolean("scrollMode", false) ? 3 : 1;
+                for (int i = 0; i < count && page[0] + i < r.getPageCount(); i++) {
+                    ImageView iv = new ImageView(this);
+                    iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    iv.setImageBitmap(renderPage(r, page[0] + i, w));
+                    pageCol.addView(iv);
+                }
                 pg.setText("Página " + (page[0] + 1) + " de " + r.getPageCount());
-                b.page = page[0]; b.pageCount = r.getPageCount(); saveCatalog();
+                b.page = page[0]; b.pageCount = r.getPageCount();
+                if (page[0] >= r.getPageCount() - 1) b.status = 2;
+                saveCatalog();
             };
+            LinearLayout row = new LinearLayout(this);
+            Button prev = btn("◀"), next = btn("▶");
             prev.setOnClickListener(v -> { if (page[0] > 0) { page[0]--; show.run(); } });
             next.setOnClickListener(v -> { if (page[0] < r.getPageCount() - 1) { page[0]++; show.run(); } });
             row.addView(prev, new LinearLayout.LayoutParams(0, -2, 1));
             row.addView(pg);
             row.addView(next, new LinearLayout.LayoutParams(0, -2, 1));
             lay.addView(row);
+            LinearLayout row2 = new LinearLayout(this);
+            Button zoomOut = ghost("Zoom −"), zoomIn = ghost("Zoom +");
+            zoomOut.setOnClickListener(v -> { zoom[0] = Math.max(0.5f, zoom[0] - 0.25f); show.run(); });
+            zoomIn.setOnClickListener(v -> { zoom[0] = Math.min(3f, zoom[0] + 0.25f); show.run(); });
+            Button mark = ghost("🔖 Marcar");
+            mark.setOnClickListener(v -> {
+                EditText in = new EditText(this);
+                in.setHint("Nome do marcador");
+                new AlertDialog.Builder(this).setTitle("Marcador na página " + (page[0] + 1)).setView(in)
+                        .setPositiveButton("Salvar", (x, y) -> {
+                            try {
+                                JSONObject m = new JSONObject();
+                                m.put("page", page[0]);
+                                m.put("name", in.getText().toString().trim());
+                                b.bookmarks.put(m); saveCatalog();
+                                Toast.makeText(this, "Marcador salvo.", Toast.LENGTH_SHORT).show();
+                            } catch (Exception ignored) {}
+                        }).setNegativeButton("Cancelar", null).show();
+            });
+            Button note = ghost("✎ Anotar");
+            note.setOnClickListener(v -> {
+                EditText in = new EditText(this);
+                in.setText(b.notes.optString(String.valueOf(page[0]), ""));
+                in.setHint("Sua anotação desta página");
+                new AlertDialog.Builder(this).setTitle("Anotação · página " + (page[0] + 1)).setView(in)
+                        .setPositiveButton("Salvar", (x, y) -> {
+                            try {
+                                if (in.getText().toString().trim().isEmpty()) b.notes.remove(String.valueOf(page[0]));
+                                else b.notes.put(String.valueOf(page[0]), in.getText().toString().trim());
+                                saveCatalog();
+                                Toast.makeText(this, "Anotação salva.", Toast.LENGTH_SHORT).show();
+                            } catch (Exception ignored) {}
+                        }).setNegativeButton("Cancelar", null).show();
+            });
+            Button speak = ghost("🔊 Ouvir");
+            speak.setOnClickListener(v -> {
+                if (!ttsReady) { Toast.makeText(this, "Voz em português não disponível neste aparelho.", Toast.LENGTH_LONG).show(); return; }
+                String noteTxt = b.notes.optString(String.valueOf(page[0]), "");
+                String txt = b.title + ". Página " + (page[0] + 1) + " de " + r.getPageCount() + "."
+                        + (noteTxt.isEmpty() ? "" : " Sua anotação: " + noteTxt);
+                tts.speak(txt, TextToSpeech.QUEUE_FLUSH, null, "acervo");
+            });
+            row2.addView(zoomOut, new LinearLayout.LayoutParams(0, -2, 1));
+            row2.addView(zoomIn, new LinearLayout.LayoutParams(0, -2, 1));
+            row2.addView(mark, new LinearLayout.LayoutParams(0, -2, 1));
+            row2.addView(note, new LinearLayout.LayoutParams(0, -2, 1));
+            row2.addView(speak, new LinearLayout.LayoutParams(0, -2, 1));
+            lay.addView(row2);
             AlertDialog d = new AlertDialog.Builder(this).setView(lay)
                     .setNegativeButton("Fechar", null).create();
             d.setOnDismissListener(x -> {
                 b.page = page[0]; saveCatalog(); render();
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                if (tts != null) tts.stop();
                 try { r.close(); fd.close(); } catch (Exception ignored) {}
                 if (deleteOnClose) temp.delete();
             });
@@ -516,6 +978,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         super.onDestroy();
+        if (tts != null) { tts.stop(); tts.shutdown(); }
         File[] fs = getCacheDir().listFiles();
         if (fs != null) for (File f : fs)
             if (f.getName().startsWith("reading-")) f.delete();
